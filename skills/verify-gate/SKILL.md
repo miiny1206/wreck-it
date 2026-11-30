@@ -141,7 +141,8 @@ ready, so the first ticket reaches QA without waiting for the slowest.
 
 **Base defects inside the ticket's rule are Fails.** `verdict.py` lists every `tc.md` row whose result parks a
 defect on the base ("pre-existing", "on base", "base same", "not caused by this"; override the pattern with
-`WRECKIT_BASE_PHRASES` for another language). `lint` prints them. A PASS needs
+`WRECKIT_BASE_PHRASES` or `base_phrases` in the labels file for another language). Tables and `risk.md` in
+another language work through `~/.config/wreck-it/labels.json` (`labels.example.json`). `lint` prints them. A PASS needs
 `--base-ok "<row ID>: <why it is outside every ticket's expected rule>"` for each, and `risk.md` "Retest by QA"
 may not say "none" while any exist. Before passing one, read the ticket's Expected again. A ticket whose
 Expected said "close the popup, show the toast on top" covered the network and 401 errors a verifier had

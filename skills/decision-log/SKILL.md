@@ -61,7 +61,8 @@ the row with result `waiting for user`, and ask.
    - anything the user would miss on a skim.
 
    Reviewer: a fresh subagent that did none of the work, on a different model when your harness offers
-   one. If it cannot run, say the run is unreviewed and why.
+   one. That model errors or hasn't answered in 5 min: stop it and use a fresh subagent on your own
+   model. Name the reviewer in the reply. Nobody could review: say the run is unreviewed and why.
 
 ## Reply
 

@@ -80,6 +80,7 @@ has (agent-device, Maestro, Playwright, adb, simctl).
 | `WRECKIT_VARIANT_DIR_RE` | `scenarios.py` | `(?:brands\|variants\|tenants)/([^/]+)/` |
 | `WRECKIT_TRANSCRIPT_ROOTS` | `verdict.py`, `code_review.py` | Claude Code and Codex session dirs |
 | `WRECKIT_BASE_PHRASES` | `verdict.py` | English phrases that park a defect on base |
+| `WRECKIT_LABELS` | `verdict.py` | `~/.config/wreck-it/labels.json`: your own table and risk labels (another language, your tracker's words) mapped onto the English ones; see `skills/verify-gate/labels.example.json` |
 | `DEVICE_SLOT_CONFIG` | `device-slot` | `~/.config/device-slot` |
 | `ROCKXY_MCP` | `rockxy.py` | the Rockxy app's MCP binary |
 

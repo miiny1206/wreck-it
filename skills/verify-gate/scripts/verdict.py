@@ -34,11 +34,29 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import code_review  # noqa: E402
 
 DIR = os.path.expanduser("~/.claude/verdicts")
+# Your own labels (another language, your tracker's words), mapped onto the English ones this script checks.
+# ~/.config/wreck-it/labels.json or $WRECKIT_LABELS: {"aliases": {"<your label>": "<English label>"},
+# "none_words": ["<your word for none>"], "base_phrases": "<regex added to BASE_NA>"}. See labels.example.json.
+_LP = os.path.expanduser(os.environ.get("WRECKIT_LABELS") or "~/.config/wreck-it/labels.json")
+LABELS = json.load(open(_LP)) if os.path.exists(_LP) else {}
+ALIASES = sorted(((k.lower(), v) for k, v in (LABELS.get("aliases") or {}).items()), key=lambda kv: -len(kv[0]))
+NONE = "|".join(["none", "no", "nothing"] + [re.escape(w) for w in LABELS.get("none_words") or []])
+
+
+def canon(text):
+    """A cell or label in your words -> the English label it maps to (prefix match), lower-cased."""
+    t = text.strip().strip("*_ ").lower()
+    for k, v in ALIASES:
+        if t.startswith(k):
+            return (v + t[len(k):]).lower()
+    return t
+
+
 # Rows parked as "already on base" were inside what QA expected (every error closes the sheet), so QA
 # reopened the ticket. A base defect inside the ticket's expected rule is a Fail at this SHA.
-BASE_NA = re.compile(os.environ.get("WRECKIT_BASE_PHRASES") or
-                     r"pre-?exist|(on|in) (the )?base|base (also|too|same|as well)\b|already (on|in) (the )?base|"
-                     r"not caused by (this|the)", re.I)
+BASE_NA = re.compile((os.environ.get("WRECKIT_BASE_PHRASES") or
+                      r"pre-?exist|(on|in) (the )?base|base (also|too|same|as well)\b|already (on|in) (the )?base|"
+                      r"not caused by (this|the)") + ("|" + LABELS["base_phrases"] if LABELS.get("base_phrases") else ""), re.I)
 GAP = re.compile(r"not (exercised|driven|tested|run|covered|verified)|untested|design limit|"
                  r"still (freez|crash|fail|break|hang)|\bmock(ed)?\b|\b\d+ fail(ed|s)?\b|red check|"
                  r"rerun by (the )?orchestrator|(shown|proven) from (the )?source", re.I)  # a PASS naming one of these is ISSUES or BLOCKED
@@ -82,7 +100,7 @@ def check_tc(path, tickets, release=False, scenarios=(), draft=False):
     cells = [c for c in cells if not all(re.fullmatch(r":?-{2,}:?", x or "--") for x in c)]
     if len(cells) < 2:
         sys.exit(f"TC table {path} has no rows")
-    head = [h.lower().strip("* ") for h in cells[0]]
+    head = [canon(h) for h in cells[0]]
     if "type" not in head:
         sys.exit("TC table needs a 'Type' column (Build / QA / User / Repro / Port / Impact / Edge / Crash / Perf / "
                  "Security / Regression)")
@@ -100,16 +118,16 @@ def check_tc(path, tickets, release=False, scenarios=(), draft=False):
     base = os.path.dirname(path)
     for r in cells[1:]:
         r += [""] * (len(head) - len(r))
-        types.append(r[ti].lower())
+        types.append(canon(r[ti]))
         cov = row_tickets(r[tk]) if tk is not None else None
-        tagged.append((r[ti].lower(), cov))
+        tagged.append((canon(r[ti]), cov))
         texts.append(" ".join(r))
         for i in res:
             if BASE_NA.search(r[i]):
                 base_rows.append(f"{r[0]} {head[i]}")
         if cov and batch and cov - set(batch):
             bad.append(f"{r[0]}: Ticket {sorted(cov - set(batch))} is not in --tickets {batch}")
-        if "build" in r[ti].lower():
+        if "build" in canon(r[ti]):
             build_text += " " + " ".join(r)
         if draft:
             for i in res:
@@ -262,6 +280,11 @@ def check_risk(path, tc=None):
     if not os.path.exists(path):
         sys.exit(f"risk file {path} does not exist")
     text = open(path, errors="ignore").read()
+    if ALIASES:  # "<your label>: ..." -> "<English label>: ..."
+        def _line(l):
+            m = re.match(r"^(\W*)([^:：]+?)(\s*[:：].*)$", l)
+            return m.group(1) + canon(m.group(2)) + m.group(3) if m else l
+        text = "\n".join(_line(l) for l in text.splitlines())
     out, missing = {}, []
     for lab in RISK_LABELS:
         m = re.search(r"^\W*" + re.escape(lab) + r"\W*[:：]\s*(\S.*)$", text, re.I | re.M)
@@ -274,10 +297,10 @@ def check_risk(path, tc=None):
     if not re.match(r"\W*(L|M|H|low|medium|high)\b", out["Level"], re.I):
         sys.exit(f"risk.md 'Level' must start with L/M/H: {out['Level']!r}")
     qa = out["Retest by QA"]
-    if tc and re.match(r"\W*(none|no|nothing)\b", qa, re.I) and tc.get("base_rows"):
+    if tc and re.match(r"\W*(" + NONE + r")\b", qa, re.I) and tc.get("base_rows"):
         sys.exit("risk.md says 'Retest by QA: none', but rows were parked as a base defect: "
                  f"{tc['base_rows']}. List them for QA in words QA can test")
-    if tc and re.match(r"\W*(none|no|nothing)\b", qa, re.I) and tc["na"]:
+    if tc and re.match(r"\W*(" + NONE + r")\b", qa, re.I) and tc["na"]:
         sys.exit("risk.md says 'Retest by QA: none', but the table has N/A rows: list those rows for QA")
     return {"path": path, "level": out["Level"], "not_checked": out["Not checked"], "qa": qa}
 NATIVE = re.compile(r"(^|/)(ios|android)/|Podfile|\.podspec$|(^|/)app\.(json|config\.[jt]s)$|(^|/)plugins/|"

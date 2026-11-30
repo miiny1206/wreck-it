@@ -40,9 +40,9 @@ after the code, nobody looked for missing cases, and three agents each parked a 
 Step 3 starts once the rule exists and takes step 2's rows as they land. Step 4 runs beside step 5.
 
 The case reviewer runs on a different model when you have one, since a second model misses
-different things. One call per batch, every ticket in it. No answer in 15 min: a fresh agent on
-your own model gets the same brief, and `plan.md` and the verdict say which model reviewed the
-cases. The brief:
+different things. One call per batch, every ticket in it. If that model errors or hasn't answered
+in 5 min, stop it and give the same brief to a fresh agent on your own model. `plan.md` and the
+verdict say which model reviewed the cases. The brief:
 
 > Here is what QA expects and our test table. You don't know how it was fixed. List every case a
 > customer can hit inside each rule that the table misses: every producer of the behaviour
