@@ -177,6 +177,10 @@ what was missing.
   proves each issue fixed (red at the prior SHA, green at the new one), and checks what the diff touches.
   Record it with `--carries <prior sha>`. `verdict.py` refuses unless the prior verdict was PASS or ISSUES with
   evidence, the prior is an ancestor, and the delta is ≤300 lines.
+- A commit already merged and built keeps its hash. A reopened ticket, or one in test that misses cases, gets only
+  the missing rows run on that build (wreck-it R4b), recorded with `write <sha> PASS --supplement --tc <new rows>`.
+  It needs a PASS at that commit that lists the ticket; it skips the required row types and the code review (the
+  code didn't change) but still checks the verifier, evidence, base parking and the spot check.
 - `BLOCKED`: unblock the verifier (device, account, data) or tell the user plainly that the change is not
   verified and why. Never merge on "typecheck passed".
 - The user may waive the gate for a SHA, only in so many words. Record it with

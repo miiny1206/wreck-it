@@ -187,6 +187,15 @@ Regression (R4).
 
 **R4. Code changed: rerun** the touched rows and Regression.
 
+**R4b. Merged and built: the hash stays.** Once a commit is merged and built for QA, its passed rows
+stand for that hash. Don't rerun them and don't reopen its batch.
+- QA reopens a ticket, or a ticket in test turns out to miss cases: write only the missing rows (QA's
+  Fail and the cases inside the rule the table never had). Code unchanged: run them on the same build
+  and record them with `verdict.py write <sha> PASS --supplement`. Code changed: it is a new commit, R4.
+- A Fail in a supplement row means a fix, so a new commit and R4. It never reopens the passed rows.
+- New work after a merge starts a new session dir with a new plan, base = the shipped hash. Nothing
+  carries over from the old batch: no plan, devices, rows or "known" lists.
+
 **R5. Risk after** (`risk.md`, by the verifier, from `git diff base..head` and its run). One line
 each, `none` when empty: Unplanned diff, Behaviour change, Not checked (and who covers it), Found on
 the way, Release (OTA or binary, rollback), Watch (the APM query, how long), Level (L/M/H, why, why

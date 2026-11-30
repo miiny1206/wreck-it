@@ -87,9 +87,10 @@ def row_tickets(cell):
 EVIDENCE_COLS = {"evidence"}
 
 
-def check_tc(path, tickets, release=False, scenarios=(), draft=False):
+def check_tc(path, tickets, release=False, scenarios=(), draft=False, supplement=False):
     """The verifier's TC table (markdown). Returns a summary, or exits naming what blocks a PASS.
-    draft=True (`lint` before the run): only the shape and the required rows; results and evidence may still be empty."""
+    draft=True (`lint` before the run): only the shape and the required rows; results and evidence may still be empty.
+    supplement=True: only the rows added to a commit that already passed, so no required row types or scenarios."""
     if not path:
         sys.exit("a PASS needs --tc <evidence dir>/tc.md: the verifier's TC table (wreck-it ticket lane, R2)")
     path = os.path.abspath(os.path.expanduser(path))
@@ -171,6 +172,8 @@ def check_tc(path, tickets, release=False, scenarios=(), draft=False):
     if release:
         out["build_text"] = build_text
         out["tagged"] = tagged
+        return out
+    if supplement:
         return out
     for t, kind in tickets.items():
         need_rows(tagged, t, kind, "TC table")
@@ -548,6 +551,42 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def write_supplement(a, sha):
+    """Rows added to a commit that already passed (QA reopened a ticket, or a ticket in test lacks cases). The commit is
+    merged and built, so its hash and its passed rows stand; only the new rows run, on the same build."""
+    prior = load(sha)
+    stage = "release" if has_pass(prior, "release") else "local" if has_pass(prior, "local") else None
+    if not stage:
+        sys.exit(f"no PASS at {sha[:10]} to add rows to. Changed code is a new commit: verify it (R4 / --carries)")
+    base = has_pass(prior, stage)
+    tks = parse_tickets(a.tickets, a.kind)
+    passed = batch_tickets(prior, stage)
+    extra = sorted(t for t in tks if t and passed and t not in passed)
+    if extra:
+        sys.exit(f"--tickets {extra} never passed at {sha[:10]} ({sorted(passed)} did): a supplement adds rows to a ticket "
+                 "that passed at this commit")
+    if a.verdict != "PASS":
+        entry = {"sha": sha, "verdict": a.verdict, "stage": stage, "verifier": a.verifier, "note": a.note, "ts": now(),
+                 "tickets": {t: k for t, k in tks.items() if t}, "supplement": True}
+        return save(sha, entry)
+    if GAP.search(a.note) and not a.gap_ok.strip():
+        sys.exit(f"the note names a gap or defect ({GAP.search(a.note).group(0)!r}): that is ISSUES or BLOCKED")
+    ev = [os.path.abspath(os.path.expanduser(e)) for e in a.evidence]
+    if not ev or any(not os.path.exists(e) for e in ev):
+        sys.exit("a supplement PASS needs --evidence paths that exist")
+    verifier = check_verifier(a.verifier, sha)
+    tc = check_tc(a.tc, tks, supplement=True)
+    check_base_rows(tc, a.base_ok)
+    risk = check_risk(a.risk, tc) if a.risk else base.get("risk")
+    nfiles = check_fresh(sha, tc["files"] + ev)
+    spot = check_spot(sha, tc, a.spot)
+    entry = {k: v for k, v in base.items() if k not in ("history", "ts", "note", "verifier", "evidence")}
+    entry.update({"verdict": "PASS", "verifier": verifier, "evidence": ev, "note": a.note, "ts": now(),
+                  "risk": risk, "supplement": {"tc": tc, "spot": spot, "evidence_files_checked": nfiles,
+                                               "adds_to": base.get("ts"), "base_ok": a.base_ok}})
+    save(sha, entry)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -562,6 +601,9 @@ def main():
     w.add_argument("--gap-ok", default="", help="why a gap/defect phrase in --note is not something a user hits")
     w.add_argument("--base-ok", action="append", default=[],
                    help='"<row ID>: <why this base defect is outside every ticket\'s expected rule>", one per row tc.md parks on the base')
+    w.add_argument("--supplement", action="store_true",
+                   help="rows added to a commit that already has a PASS (merged and built: the hash stays). --tc holds "
+                        "only the new rows; the passed rows are not rerun")
     w.add_argument("--carries", default="", help="prior sha whose live verdict this delta re-verify builds on")
     w.add_argument("--tc", default="", help="the verifier's TC table, tc.md (required for PASS)")
     w.add_argument("--kind", choices=["bug", "task", "port"], default="bug",
@@ -607,7 +649,9 @@ def main():
     a = ap.parse_args()
     sha = full_sha(a.sha)
 
-    if a.cmd == "write":
+    if a.cmd == "write" and a.supplement:
+        write_supplement(a, sha)
+    elif a.cmd == "write":
         ev = [os.path.abspath(os.path.expanduser(e)) for e in a.evidence]
         missing = [e for e in ev if not os.path.exists(e)]
         if missing:
