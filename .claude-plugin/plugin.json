@@ -1,0 +1,27 @@
+{
+  "name": "wreck-it",
+  "version": "0.1.0",
+  "description": "Test changes on the real system and gate merges on a verdict from an agent that did not write the code: wreck-it (testing method), verify-gate (fresh verifier, code review, verdict script) and decision-log (reviewable trail for unattended runs).",
+  "author": {
+    "name": "miiny1206",
+    "url": "https://github.com/miiny1206"
+  },
+  "homepage": "https://github.com/miiny1206/wreck-it",
+  "repository": "https://github.com/miiny1206/wreck-it",
+  "license": "MIT",
+  "keywords": ["testing", "qa", "verification", "code-review", "mobile", "skills"],
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/wreck-it/scripts/resume-hint.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

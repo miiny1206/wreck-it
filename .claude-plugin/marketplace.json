@@ -1,0 +1,15 @@
+{
+  "name": "wreck-it",
+  "description": "Skills for testing changes on the real system and gating merges on an independent verdict.",
+  "owner": {
+    "name": "miiny1206",
+    "url": "https://github.com/miiny1206"
+  },
+  "plugins": [
+    {
+      "name": "wreck-it",
+      "description": "wreck-it, verify-gate and decision-log skills",
+      "source": "./"
+    }
+  ]
+}

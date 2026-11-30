@@ -1,0 +1,34 @@
+#!/bin/bash
+# Device budget for one machine. Too many emulators plus native builds on a 32 GB Mac ended in jetsam
+# kills and a WindowServer watchdog panic, so every agent asks for a slot before it boots or builds.
+# Usage: device-slot wait android|ios|build   (blocks until under the limit, max 45 min)
+#        device-slot status
+# Counts what is really running, so there is no lock to leak. Call it right before booting an
+# emulator / simulator or starting a native build (xcodebuild, gradle assemble/bundle).
+LIM_android=2; LIM_ios=2; LIM_build=1; MEM_MIN=30   # % free; each 6 GB AVD takes ~9 GB
+# Per-machine overrides (e.g. a laptop: LIM_android=1 LIM_ios=1 MEM_MIN=20), sourced if present.
+[ -f "${DEVICE_SLOT_CONFIG:-$HOME/.config/device-slot}" ] && . "${DEVICE_SLOT_CONFIG:-$HOME/.config/device-slot}"
+count() {
+  case $1 in
+    android) pgrep -f qemu-system | wc -l ;;
+    ios) xcrun simctl list devices booted 2>/dev/null | grep -c Booted ;;
+    build) ps -Ao args | grep -E "xcodebuild (-workspace|-project|archive|build)|GradleWrapperMain .*(assemble|bundle)" | grep -v -E "grep|AgentDevice" | wc -l ;;
+  esac | tr -d ' '
+}
+mem() {  # % of memory free (macOS memory_pressure, else Linux /proc/meminfo)
+  if command -v memory_pressure >/dev/null; then memory_pressure | awk '/free percentage/{gsub("%","");print $NF}'
+  else awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\n", a*100/t}' /proc/meminfo; fi
+}
+status() { echo "android $(count android)/$LIM_android  ios $(count ios)/$LIM_ios  build $(count build)/$LIM_build  mem free $(mem)% (min $MEM_MIN)"; }
+case $1 in
+  status) status ;;
+  wait)
+    k=$2; lim_var=LIM_$k; lim=${!lim_var}; [ -z "$lim" ] && { echo "kind: android|ios|build"; exit 2; }
+    end=$(( $(date +%s) + 2700 ))
+    while [ "$(count $k)" -ge "$lim" ] || [ "$(mem)" -lt "$MEM_MIN" ]; do
+      [ $(date +%s) -ge $end ] && { echo "no $k slot after 45 min: $(status)"; exit 1; }
+      echo "waiting for $k slot: $(status)"; sleep 30
+    done
+    echo "slot free: $(status)" ;;
+  *) echo "usage: device-slot wait android|ios|build | status"; exit 2 ;;
+esac
