@@ -91,8 +91,9 @@ def repro_runs(log):
     return runs
 
 
-NATIVE = re.compile(r"(^|/)(ios|android)/|Podfile|\.podspec$|(^|/)app\.(json|config\.[jt]s)$|(^|/)plugins/|"
+NATIVE = re.compile(r"(^|/)(ios|android)/|Podfile|\.podspec$|(^|/)app\.(json|config\.[jt]s)$|(^|/)[\w.-]*plugins?/|"
                     r"(^|/)patches/|\.(gradle|kts|pbxproj|plist|entitlements|xcconfig|m|mm|swift|kt|java)$|(^|/)eas\.json$")
+TESTISH = re.compile(r"\.(md|txt)$|(^|/)(docs?|__tests__|__mocks__|tests?|e2e|fixtures?|__fixtures__)/|\.(test|spec)\.")
 WEB = re.compile(r"(^|/)(next|vite|nuxt|astro)\.config|(^|/)(pages|public)/")
 
 
@@ -106,9 +107,10 @@ def suggest_channel(base, head, cwd=None):
     read = lambda f: open(f, errors="ignore").read() if os.path.exists(f) else ""
     ota = any(re.search(r'"(expo-updates|react-native-code-push|@better-update/[^"]+|@hot-updater/[^"]+)"', read(f)) for f in pkgs)
     mobile = any(re.search(r'"(react-native|expo)"', read(f)) for f in pkgs)
-    native = [n for n in names if NATIVE.search(n)]
-    deps = [n for n in names if n.endswith(("package.json", "bun.lock", "yarn.lock", "package-lock.json"))]
-    code = [n for n in names if not re.search(r"\.(md|txt)$|(^|/)(docs?|__tests__|tests?|e2e)/|\.test\.|\.spec\.", n)]
+    code = [n for n in names if not TESTISH.search(n)]
+    # test fixtures (a sample Xcode project, a Podfile under __tests__) are not what the app ships
+    native = [n for n in code if NATIVE.search(n)]
+    deps = [n for n in code if n.endswith(("package.json", "bun.lock", "yarn.lock", "package-lock.json"))]
     if not code:
         return "none", ["only docs/tests changed"]
     if mobile:
