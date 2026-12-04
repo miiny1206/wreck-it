@@ -502,6 +502,27 @@ def pid_alive(pid):
         return False
 
 
+def put_back(top, sha, paths):
+    """Return the swapped files, and only them, to their state at `sha`; anything else in the tree is left
+    alone. Afterwards those paths must show no change, or the run stops (marker kept, so the next prove retries)."""
+    paths = list(paths)
+    if not paths:
+        return
+    tracked = set(git("ls-tree", "-r", "--name-only", sha, "--", *paths, cwd=top).split("\n"))
+    for p in paths:
+        if p in tracked:
+            git("checkout", sha, "--", p, cwd=top)
+        else:  # the base had it, the branch deleted it: drop it again
+            git("rm", "-q", "--cached", "--ignore-unmatch", "--", p, cwd=top)
+            try:
+                os.remove(os.path.join(top, p))
+            except FileNotFoundError:
+                pass
+    left = git("status", "--porcelain", "--no-renames", "--untracked-files=all", "--", *paths, cwd=top)
+    if left:
+        sys.exit(f"prove: these swapped files did not come back to {sha[:10]}; check them by hand:\n{left}")
+
+
 def recover_swap(cwd):
     """A prove killed mid-swap (SIGKILL, a stopped agent, a reboot) leaves base files in the tree. Put HEAD
     back before anything else reads it. Returns a message, or None when there was nothing to do."""
@@ -530,16 +551,7 @@ def recover_swap(cwd):
     if other:
         sys.exit(f"prove: an interrupted prove left base files in this tree, and these other files changed since: "
                  f"{other[:10]}. Nothing touched, so that work is not lost. Commit or stash it, then prove again. {manual}")
-    tracked = set(git("ls-tree", "-r", "--name-only", sha, "--", *paths, cwd=top).split("\n")) if paths else set()
-    for p in paths:
-        if p in tracked:
-            git("checkout", sha, "--", p, cwd=top)
-        else:  # the base had it, the branch deleted it: drop it again
-            git("rm", "-q", "--cached", "--ignore-unmatch", "--", p, cwd=top)
-            try:
-                os.remove(os.path.join(top, p))
-            except FileNotFoundError:
-                pass
+    put_back(top, sha, paths)
     os.remove(m)
     return f"put back {len(paths)} file(s) at {sha[:10]} after an interrupted prove (started {st.get('at', '?')})"
 
@@ -608,13 +620,11 @@ def repro_on_base(qa, pr, cwd, sha):
             touch(p for st, p in swap)
             bc, bout = run(x["command"])
         finally:
-            git("reset", "-q", "--hard", sha, cwd=top)
+            # only the swapped files: an edit someone made elsewhere in the tree during the run stays
+            put_back(top, sha, [p for st, p in swap])
             touch(p for st, p in swap)
             if os.path.exists(marker):
                 os.remove(marker)
-        if git("status", "--porcelain", "--untracked-files=no", cwd=top) or any(
-                os.path.exists(os.path.join(top, p)) for st, p in changes if st.startswith("D")):
-            sys.exit("prove: the tree did not come back to HEAD after the base run; check `git status` by hand")
         want = x.get("expect")
         if bc == 0:
             b = "pass"
