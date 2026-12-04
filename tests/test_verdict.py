@@ -581,7 +581,9 @@ class Report(Gate):
         self.assertEqual(r.returncode, 0, r.stderr)
         out = open(r.stdout.strip()).read()
         self.assertIn("Fixed: empty input no longer crashes.", out)
-        self.assertIn("Machine proof: repro test red on base, green on head; property (200 runs); mutation 91%.", out)
+        self.assertIn("_For developers: report <https://r.example/x>; machine proof: repro test red on base, green on head; "
+                      "property (200 runs); mutation 91%_", out)
+        self.assertIn("**What QA does:** watch the videos. Nothing to test by hand.", out)
         self.assertIn("Which device do you test on?", out)
         self.assertIn("Use any phone", out)
         for gone in ("Should the icon be white?", "APP-2 only question", "fuzz", "APP-9", "first tap", "old cache",
@@ -598,8 +600,22 @@ class Report(Gate):
         out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
         self.assertIn("**Ready for Test.** Empty input works again.", out)
         self.assertNotIn("Fixed: empty input", out)
-        self.assertIn("![C1 still](/api/v3/attachments/1/content)", out)
-        self.assertIn("C1: the driver relaunched the app", out)
+        still = [l for l in out.splitlines() if "![C1 still](/api/v3/attachments/1/content)" in l]
+        self.assertTrue(still and still[0].startswith("| C1 | zoom |"), "a still is a table row, never a loose image")
+        row = [l for l in out.splitlines() if l.startswith("| C1 |") and "still" not in l][0]
+        self.assertIn("**Note:** the driver relaunched the app", row)
+
+    def test_plain_text_for_qa_and_machine_cases_out_of_the_table(self):
+        q = json.load(open(self.qa_path))
+        q["report_url"] = "https://r.example/x"
+        q["cases"][0].update(ticket="APP-1", qa_text="Open the app and type nothing", shows="POST /x with body {}")
+        q["cases"].append({"id": "M1", "ticket": "APP-1", "kind": "Machine", "shows": "fuzz the parser", "result": "Pass"})
+        json.dump(q, open(self.qa_path, "w"))
+        out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
+        self.assertIn("Open the app and type nothing", out)
+        self.assertNotIn("POST /x", out)
+        self.assertNotIn("| M1 |", out)
+        self.assertIn("1 more case is checked by automated tests", out)
 
     def test_without_a_report_page_nothing_is_lost(self):
         out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()

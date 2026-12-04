@@ -216,14 +216,17 @@ field), and the owner of each open question. `--mention <user id>:<Name>` puts t
 
 Post `comment.md` on the ticket and move the status. The comment and the report are in the
 language set in `~/.config/wreck-it/config.json` (default English; the gate rejects other text when
-`language` is `en`). The comment is short and only what QA acts on, in this order: mentions, status and
-what the ticket fixes; the build QA installs (`build.qa_build`); the report link; the machine proof in
-one line (repro, techniques by name, mutation %); **"QA only watches the videos"** or **"QA watches the
-videos and tests N cases by hand"**; setup; side defects filed; the case table with a video or `not
-filmed` per platform; the hand tests' steps; open questions for QA. Machine-test details, review
-findings, dependencies, signing, risks, release blockers, not-fixed items and questions for anyone else
-are on the report page, never in the comment. In a batch, each ticket's comment holds only its items
-(tag questions, risks and hand tests with `ticket`, dependencies and side defects with `for`).
+`language` is `en`). The reader is a QA who does not read code: no tool, protocol, event or commit names
+in what they read, and no machine-proof numbers. Write `tickets[].summary`, `cases[].qa_text` (falls back
+to `shows`), setup, hand-test steps and side-defect `what` in the words the app shows on screen. The
+comment, in this order: mentions, status and what changed for the user; **Build to test** (the build
+number QA installs, nothing else); **What QA does** (watch the videos, or which hand tests); **Before you
+start** (setup); defects filed during testing; one table of the filmed cases, where watch notes sit in the
+case's row and each still is a row of its own (never a loose image); one line counting the cases only a
+machine checks; hand tests; questions for QA; one italic footer for developers (report link, machine
+proof). Review findings, dependencies, signing, risks, release blockers, not-fixed items and questions for
+anyone else are on the report page, never in the comment. In a batch, each ticket's comment holds only
+its items (tag questions, risks and hand tests with `ticket`, dependencies and side defects with `for`).
 
 ## qa.json
 
@@ -250,7 +253,7 @@ are on the report page, never in the comment. In a batch, each ticket's comment 
            "mutation": {"tool": "stryker", "files": ["..."], "killed": 40, "total": 44, "score": 91,
                         "survivors_note": "4 equivalent", "survivors_unexplained": 0},
            "suites": "app 412/412"},
- "cases": [{"id": "REPRO-01", "ticket": "APP-153", "kind": "Repro", "shows": "...", "expected": "...",
+ "cases": [{"id": "REPRO-01", "ticket": "APP-153", "kind": "Repro", "shows": "...", "qa_text": "the same in screen words, for QA", "expected": "...",
             "result": "Pass", "ios": "clips/REPRO-01-ios.mp4", "android": "not filmed: shared JS, same code path",
             "note": "", "watch_note": "only what QA must know to read this video right (a relaunch by the driver)",
             "stills": [{"src": "zoomed frame of evidence too small in the video", "caption": "status bar icon"}],
