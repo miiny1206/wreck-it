@@ -10,7 +10,7 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 
 | Gate | What `verdict.py record --stage …` requires |
 |---|---|
-| `merge` | `proof.log` from `verdict.py prove` at the commit, exit 0; each bug's repro red on base and green on head; a machine technique (or a reason for none) per ticket; every case filmed or `not filmed: <why>`, clips newer than the commit; a Smoke case |
+| `merge` | `proof.log` from `verdict.py prove` at the commit on a clean tree, exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every case filmed by `film.py` (non-empty, unchanged since compose, `--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case |
 | `ready` | all of the above on the build QA installs, or a local release build that matches it (`build.same_as`: env, runtime, release config, ships_as), plus the handoff: scope fixed / not fixed, build (version, channel, ref, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language |
 
 Hooks call `verdict.py check <sha> --for merge|resolve [--ticket X]`. A PASS on an earlier commit

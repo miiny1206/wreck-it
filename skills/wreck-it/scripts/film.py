@@ -289,6 +289,15 @@ def auto_checks(a, wires, counters, dur):
     return out
 
 
+def file_sha256(p):
+    import hashlib
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def compose(a):
     d = a.dir
     name = a.name or live(d)
@@ -377,7 +386,7 @@ def compose(a):
     shutil.rmtree(tmp, ignore_errors=True)
     meta.update({"clip": out, "result": result, "shows": a.shows, "expected": a.expected, "build": a.build,
                  "checks": [{"text": c["text"], "ok": c["ok"]} for c in checks_all], "requests": len(wires),
-                 "composed": time.time()})
+                 "composed": time.time(), "sha256": file_sha256(out)})
     json.dump(meta, open(os.path.join(d, name + ".json"), "w"), indent=1)
     if os.path.exists(cur_path(d)) and open(cur_path(d)).read().strip() == name:
         os.remove(cur_path(d))

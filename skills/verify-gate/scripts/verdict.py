@@ -73,6 +73,24 @@ def commit_time(qa):
         return 0
 
 
+def repro_runs(log):
+    """`prove` writes one line per repro: repro\t<base>\t<head>\t<command>. Only these count; the
+    base/head fields a writer types into qa.json do not."""
+    runs = {}
+    for line in open(log, errors="ignore"):
+        if line.startswith("repro\t"):
+            _, b, h, cmd = line.rstrip("\n").split("\t", 3)
+            runs[cmd] = (b, h)
+    return runs
+
+
+def config():
+    try:
+        return json.load(open(os.path.expanduser("~/.config/wreck-it/config.json")))
+    except Exception:
+        return {}
+
+
 # ---------------------------------------------------------------- checks
 def check_proof(qa, out):
     pr = qa.get("proof") or {}
@@ -90,14 +108,25 @@ def check_proof(qa, out):
             out.append(f"proof.log was run at {m.group(1)[:10] if m else '?'}, build.commit is {sha[:10]}")
         if not e or e.group(1) != "0":
             out.append(f"proof.command exited {e.group(1) if e else '?'} (see proof.log)")
+        if re.search(r"^dirty=yes", head, re.M):
+            out.append("proof.log was run on a dirty tree (uncommitted or untracked files): commit, then prove again")
+    ran = repro_runs(log) if os.path.exists(log) else {}
     for t in qa.get("tickets", []):
         if t.get("kind") == "bug":
             reps = [r for r in pr.get("repro", []) if r.get("ticket") == t["id"]]
             if not reps and not pr.get("repro_none", {}).get(t["id"]):
                 out.append(f"{t['id']}: no repro test (red on base, green on head), and no proof.repro_none reason")
             for r in reps:
-                if str(r.get("base", "")).lower() != "fail" or str(r.get("head", "")).lower() != "pass":
-                    out.append(f"{t['id']}: repro {r.get('test')} must fail on base and pass on head")
+                if not r.get("command") or not r.get("files"):
+                    out.append(f"{t['id']}: repro {r.get('test')} needs 'command' (runs only this test) and 'files' "
+                               f"(the test files), so `prove` runs it on base itself")
+                    continue
+                got = ran.get(r["command"])
+                if not got:
+                    out.append(f"{t['id']}: repro {r.get('test')} has no base/head run in proof.log; run `verdict.py prove`")
+                elif got != ("fail", "pass"):
+                    out.append(f"{t['id']}: repro {r.get('test')} ran base={got[0]} head={got[1]} in proof.log; "
+                               f"it must fail on base and pass on head")
         techs = [x for x in pr.get("techniques", []) if t["id"] in x.get("tickets", [t["id"]])]
         if not techs and not (pr.get("techniques_none") or {}).get(t["id"]):
             out.append(f"{t['id']}: no machine technique recorded (property/model/fuzz/metamorphic/golden/"
@@ -130,7 +159,44 @@ def cell_ok(qa, case, plat, out, need_newer):
         return False
     if need_newer and os.path.getmtime(p) < need_newer:
         out.append(f"{case['id']} {plat}: clip is older than the commit it claims to show")
+    if os.path.getsize(p) == 0:
+        out.append(f"{case['id']} {plat}: clip {v} is empty")
+        return False
+    side = os.path.splitext(p)[0] + ".json"
+    meta = json.load(open(side)) if os.path.exists(side) else {}
+    if not meta.get("composed"):
+        out.append(f"{case['id']} {plat}: no film.py record next to the clip ({os.path.basename(side)}); "
+                   f"make it with `film.py compose`")
+        return True
+    if meta.get("sha256") and meta["sha256"] != sha256(p):
+        out.append(f"{case['id']} {plat}: clip changed after film.py made it (sha256 differs)")
+    sha = (qa.get("build") or {}).get("commit", "")
+    if sha and not any(w in sha for w in re.findall(r"\b[0-9a-f]{7,40}\b", meta.get("build", ""))):
+        out.append(f"{case['id']} {plat}: the clip's --build '{meta.get('build')}' does not name commit {sha[:7]}")
+    if str(case.get("result", "")).lower() in PASSES and not str(meta.get("result", "")).lower().startswith("pass"):
+        out.append(f"{case['id']} {plat}: qa.json says {case.get('result')}, the clip says {meta.get('result')}")
+    dur = probe_seconds(p)
+    if dur is not None and dur < 1:
+        out.append(f"{case['id']} {plat}: clip is {dur:.1f}s long")
     return True
+
+
+def sha256(p):
+    import hashlib
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def probe_seconds(p):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
+                           capture_output=True, text=True, timeout=20)
+        return float(r.stdout.strip())
+    except Exception:
+        return None  # no ffprobe, or not a video ffprobe can read: size and the film.py record still checked
 
 
 def check_cases(qa, out, stage):
@@ -162,9 +228,8 @@ def check_cases(qa, out, stage):
             miss = [p for p in plats if p not in filmed.get(tid, set())]
             if miss and not t.get("platform_note"):
                 out.append(f"{tid}: nothing filmed on {', '.join(miss)} and no platform_note saying why")
-    sm = [c for c in cases if c.get("kind") in ("Smoke", "Regression")]
-    if not sm:
-        out.append("no Smoke/Regression case (the app's main journey still works on this build)")
+    if not [c for c in cases if c.get("kind") == "Smoke"]:
+        out.append("no Smoke case (the app's main journey still works on this build)")
 
 
 EDGE_MAX, REGRESSION_MAX, FILMED_MAX = 3, 2, 3
@@ -269,7 +334,7 @@ def check_handoff(qa, out):
     for k in ("side_defects", "questions", "dependencies", "risks"):
         if k not in qa:
             out.append(f"'{k}' missing (an empty list says you looked)")
-    if qa.get("language", "en") == "en":
+    if (qa.get("language") or config().get("language") or "en") == "en":
         bad = [s for s in strings({k: v for k, v in qa.items() if k not in ("tickets",)}) if VI.search(s)]
         if bad:
             out.append(f"{len(bad)} text field(s) are not English, e.g. '{bad[0][:60]}'")
@@ -344,6 +409,71 @@ def covers(entry, purpose, ticket):
     return False
 
 
+def repro_on_base(qa, pr, cwd, sha):
+    """Run every repro command at head, then with the fix taken out: each file the branch changed since
+    build.base, except the repro's own test files, goes back to its base version (a file the branch added is
+    removed). The tree is reset to HEAD afterwards; it was clean before, so nothing of the user's is lost."""
+    base = (qa.get("build") or {}).get("base")
+    reps = [x for x in pr.get("repro", []) if x.get("command") and x.get("files")]
+    if not reps:
+        return [], True
+    if not base:
+        return ["---- repro\nbuild.base missing: cannot run repro on base\n"], False
+    top = git("rev-parse", "--show-toplevel", cwd=cwd)
+    rel_cwd = os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
+    changes = [l.split("\t", 1) for l in git("diff", "--name-status", "--no-renames", base, sha, cwd=top).splitlines()]
+    lines, ok = [], True
+
+    import tempfile
+    # Caches keyed on mtime and size (Python .pyc, make, tsc incremental) would serve the head build to the base
+    # run, or the other way round, when a swap lands in the same second with the same size. Each swap moves the
+    # files' mtime forward, and Python gets a cache of its own for these runs.
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": tempfile.mkdtemp(prefix="prove-pyc-")}
+    bump = [0.0]
+
+    def touch(paths):
+        bump[0] = max(bump[0], time.time()) + 2
+        for p in paths:
+            f = os.path.join(top, p)
+            if os.path.exists(f):
+                os.utime(f, (bump[0], bump[0]))
+
+    def run(cmd):
+        r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, env=env)
+        return r.returncode, (r.stdout + r.stderr)[-20000:]
+
+    for x in reps:
+        keep = {os.path.normpath(os.path.join(rel_cwd, f)) for f in x["files"]} | set(x["files"])
+        hc, hout = run(x["command"])
+        try:
+            for st, path in changes:
+                if path in keep:
+                    continue
+                if st.startswith("A"):
+                    git("rm", "-q", "--cached", "--", path, cwd=top)
+                    try:
+                        os.remove(os.path.join(top, path))
+                    except FileNotFoundError:
+                        pass
+                else:
+                    git("checkout", base, "--", path, cwd=top)
+            touch(p for st, p in changes if p not in keep)
+            bc, bout = run(x["command"])
+        finally:
+            git("reset", "-q", "--hard", sha, cwd=top)
+            touch(p for st, p in changes if p not in keep)
+        if git("status", "--porcelain", "--untracked-files=no", cwd=top) or any(
+                os.path.exists(os.path.join(top, p)) for st, p in changes if st.startswith("D")):
+            sys.exit("prove: the tree did not come back to HEAD after the base run; check `git status` by hand")
+        want = x.get("expect")
+        b = "fail" if bc != 0 and (not want or re.search(want, bout)) else ("pass" if bc == 0 else "error")
+        h = "pass" if hc == 0 else "fail"
+        ok &= (b, h) == ("fail", "pass")
+        lines.append(f"repro\t{b}\t{h}\t{x['command']}\n")
+        lines.append(f"---- repro {x.get('test', '')} on base (exit {bc})\n{bout}\n---- on head (exit {hc})\n{hout}\n")
+    return lines, ok
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -363,15 +493,24 @@ def main():
         pr = qa.get("proof", {})
         cwd = pr.get("cwd") or os.getcwd()
         sha = git("rev-parse", "HEAD", cwd=cwd)
-        dirty = git("status", "--porcelain", "--untracked-files=no", cwd=cwd)
+        dirty = git("status", "--porcelain", cwd=cwd)  # untracked counts: a test that is not committed proves nothing
         log = rel(qa, pr.get("log", "proof.log"))
+        if dirty:
+            with open(log, "w") as f:
+                f.write(f"sha={sha}\nexit=2\ndirty=yes\n---- git status\n{dirty}\n")
+            sys.exit(f"{log}: DIRTY tree at {sha[:10]}, nothing run. Commit (or gitignore) these first:\n{dirty}")
         t = time.time()
         r = subprocess.run(pr["command"], shell=True, cwd=cwd, capture_output=True, text=True)
+        lines, rep_ok = repro_on_base(qa, pr, cwd, sha)
         with open(log, "w") as f:
-            f.write(f"sha={sha}\nexit={r.returncode}\ndirty={'yes' if dirty else 'no'}\nseconds={time.time() - t:.0f}\n"
-                    f"command={pr['command']}\n---- stdout\n{r.stdout[-200000:]}\n---- stderr\n{r.stderr[-50000:]}\n")
-        print(f"{log}: exit {r.returncode} at {sha[:10]}{' (DIRTY tree: commit first)' if dirty else ''}")
-        sys.exit(r.returncode or (2 if dirty else 0))
+            f.write(f"sha={sha}\nexit={r.returncode}\ndirty=no\nseconds={time.time() - t:.0f}\n"
+                    f"command={pr['command']}\n" + "".join(l for l in lines if l.startswith("repro\t")) +
+                    f"---- stdout\n{r.stdout[-200000:]}\n---- stderr\n{r.stderr[-50000:]}\n" +
+                    "".join(l for l in lines if not l.startswith("repro\t")))
+        print(f"{log}: exit {r.returncode} at {sha[:10]}" +
+              "".join(f"\n  {l.split(chr(9))[3].strip()}: base {l.split(chr(9))[1]}, head {l.split(chr(9))[2]}"
+                      for l in lines if l.startswith("repro\t")))
+        sys.exit(r.returncode or (0 if rep_ok else 3))
 
     if a.cmd == "status":
         qa = load_qa(a.qa)

@@ -76,8 +76,12 @@ the inputs or tests the tests, not that every row is used.
 
 Rules:
 
-- A bug gets a **repro test**: it fails on the base commit and passes on the fix. Record both runs
-  in `proof.repro`. This is mutation testing for free: it proves the test can see the bug.
+- A bug gets a **repro test**: it fails on the base commit and passes on the fix. This is mutation
+  testing for free: it proves the test can see the bug. In `proof.repro`, give the `command` that runs
+  only that test, its test `files`, and `expect`, a regex the base failure must print (the assertion
+  message), so a base run that crashes for another reason does not count. `prove` runs it on head, then
+  with every file the branch changed except those test files put back to `build.base`, and writes both
+  results to `proof.log`. Nobody types `base: fail`; the gate reads the log.
 - A property or model test records its run count and seed. A failure keeps its shrunk
   counterexample; that case becomes an Edge clip and a fixed example test.
 - Mutation: every survivor is killed by a new test or explained (equivalent, logging only).
@@ -85,6 +89,7 @@ Rules:
   and a line in `bugs_found`.
 - All of it runs from one command, `proof.command`. The verifier runs `python3 $V prove qa.json`,
   which writes `proof.log` with the commit and exit code. The writer's own test runs do not count.
+  It refuses a dirty tree, untracked files included: a test that is not committed proves nothing.
 
 ## Step 2: film
 
@@ -133,6 +138,10 @@ Checks the script adds by itself, so nobody has to remember them: `--expect-coun
 is scanned for plain http and secrets in URLs; `--flash` runs `visual_watch.py` and is required on
 the Smoke clip and every clip that starts with a cold start. A failed auto check with `--result
 Pass` stops the compose.
+
+The gate reads the record `film.py compose` writes next to each clip (`clips/<case>-<platform>.json`):
+the clip must be non-empty, unchanged since compose (sha256), its `--build` must name `build.commit`
+(7+ hex chars), and its result must agree with the case. A clip not made by `film.py` does not count.
 
 The clip shows the app on the left; Expected, checks and requests on the right; the step and
 counters at the bottom; a result card at the end. The case id and platform name the file:
@@ -190,7 +199,8 @@ owners, blockers, risks). No other prose.
            "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
            "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
  "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/worktree",
-           "repro": [{"ticket": "APP-153", "test": "file::name", "base": "fail", "head": "pass"}],
+           "repro": [{"ticket": "APP-153", "test": "file::name", "command": "bun run jest cart.test.ts -t 'keeps owner'",
+                      "files": ["src/cart/cart.test.ts"], "expect": "Expected.*owner"}],
            "techniques": [{"name": "model", "target": "...", "runs": 1000, "seed": 42, "result": "pass", "found": ""}],
            "mutation": {"tool": "stryker", "files": ["..."], "killed": 40, "total": 44, "score": 91,
                         "survivors_note": "4 equivalent", "survivors_unexplained": 0},
