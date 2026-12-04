@@ -7,10 +7,17 @@ reviewer, and records a verdict per commit that merge and ticket hooks can ask a
   verdict.py record <qa.json> --stage merge|ready --verifier <agent id>   check, then record PASS or ISSUES
   verdict.py check  <sha> [--for merge|resolve] [--ticket APP-1]            exit 0 if a PASS covers it
   verdict.py waive  <sha> --quote "<the user's own words>" [--ticket APP-1] the user, and only the user, skips it
+  verdict.py ships   <qa.json>                       what QA gets from this diff: ota, binary or deploy
+  verdict.py shipped <qa.json> -- ota --url .. --runtime .. --platform ios [--channel ..]   after the publish:
+  verdict.py shipped <qa.json> -- binary <ipa|apk> [--version ..] [--build ..]            artifact_check.py reads
+  verdict.py shipped <qa.json> --ref "TestFlight 6.2.8 (27)" --quote "<the user's words>"  the artifact, or the
+                                                                       user says it is out; no refilm either way
 
 Stage merge: proof at the SHA, repro red on base for bugs, every case filmed on a release build of the SHA
-or marked "not filmed: <why>". Stage ready (Ready for Test / Resolved): the same cases filmed on the build
-QA gets, plus the handoff (the 7 questions QA used to ask back). Verdicts: ~/.claude/verdicts/<sha>.json.
+or marked "not filmed: <why>". Stage ready: the same cases on a local release build of the SHA, plus the
+handoff (the 7 questions QA used to ask back); it never waits for an upload. Moving the ticket (check --for
+resolve) needs that ready PASS plus `shipped`: the OTA or binary QA installs is out and is the same build.
+Verdicts: ~/.claude/verdicts/<sha>.json.
 """
 import argparse
 import glob
@@ -82,6 +89,53 @@ def repro_runs(log):
             _, b, h, cmd = line.rstrip("\n").split("\t", 3)
             runs[cmd] = (b, h)
     return runs
+
+
+NATIVE = re.compile(r"(^|/)(ios|android)/|Podfile|\.podspec$|(^|/)app\.(json|config\.[jt]s)$|(^|/)plugins/|"
+                    r"(^|/)patches/|\.(gradle|kts|pbxproj|plist|entitlements|xcconfig|m|mm|swift|kt|java)$|(^|/)eas\.json$")
+WEB = re.compile(r"(^|/)(next|vite|nuxt|astro)\.config|(^|/)(pages|public)/")
+
+
+def suggest_channel(base, head, cwd=None):
+    """What QA gets for this diff. Native files or a dependency change mean a binary; JS only means OTA when
+    the app has an OTA library. The writer confirms it in build.ships."""
+    names = git("diff", "--name-only", base, head, cwd=cwd).split()
+    if not names:
+        return "none", ["no files changed"]
+    pkgs = [os.path.join(git("rev-parse", "--show-toplevel", cwd=cwd), f) for f in git("ls-files", "*package.json", cwd=cwd).split()]
+    read = lambda f: open(f, errors="ignore").read() if os.path.exists(f) else ""
+    ota = any(re.search(r'"(expo-updates|react-native-code-push|@better-update/[^"]+|@hot-updater/[^"]+)"', read(f)) for f in pkgs)
+    mobile = any(re.search(r'"(react-native|expo)"', read(f)) for f in pkgs)
+    native = [n for n in names if NATIVE.search(n)]
+    deps = [n for n in names if n.endswith(("package.json", "bun.lock", "yarn.lock", "package-lock.json"))]
+    code = [n for n in names if not re.search(r"\.(md|txt)$|(^|/)(docs?|__tests__|tests?|e2e)/|\.test\.|\.spec\.", n)]
+    if not code:
+        return "none", ["only docs/tests changed"]
+    if mobile:
+        if native:
+            return "binary", [f"native files changed: {native[:6]}"]
+        if deps:
+            return "binary", [f"dependency files changed {deps[:4]}: a binary unless the runtime fingerprint is "
+                              f"unchanged (`bunx @expo/fingerprint` base vs head); then set ships ota with ships_reason"]
+        if not ota:
+            return "binary", ["the app has no OTA library"]
+        return "ota", ["JS/assets only and the app has OTA"]
+    return "deploy", ["web app or service: deploy to the env QA uses"]
+
+
+def publish_step(b):
+    ships = b.get("ships")
+    if ships == "binary":
+        return ("tell the user: a NEW BINARY is needed (version, build number, which brands); they build and upload; "
+                "then `verdict.py shipped qa.json -- binary <ipa|apk>` or `--ref ... --quote \"<their words>\"`")
+    if ships == "ota":
+        return ("publish the OTA only if the user already said so for this run, else ask; then "
+                "`verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> --channel <ch>`")
+    if ships == "deploy":
+        return "deploy to QA's env (ask first), then `verdict.py shipped qa.json --ref <deploy id> --quote \"<user's words>\"`"
+    if ships == "none":
+        return "nothing to publish: `verdict.py shipped qa.json --ref none`"
+    return "set build.ships (`verdict.py ships qa.json`)"
 
 
 def config():
@@ -283,27 +337,35 @@ def next_steps(qa, out, stage):
                      f"Machine cases take their result from proof.log")
     steps.append(f"the same verifier: `verdict.py record qa.json --stage merge`, then `--stage ready` "
                  f"(no separate gate round)")
-    steps.append("after PASS ready: report.py publish, comment, status")
-    if b.get("channel") == "local":
-        steps.append("publishing (OTA/binary) does not block Ready: after it, artifact_check.py and put its id in build.ref")
+    steps.append("after PASS ready: report.py html/comment (drafts), then " + publish_step(b))
+    steps.append("after `shipped`: report.py publish, post the comment, move the ticket")
     return steps
 
 
 def check_handoff(qa, out):
     b = qa.get("build", {})
-    for k in ("version", "channel", "ref", "bundle", "commit"):
+    for k in ("version", "channel", "bundle", "commit") + (() if b.get("channel") == "local" else ("ref",)):
         if not b.get(k):
             out.append(f"build.{k} missing (QA asks which build has the fix)")
+    if b.get("ships") not in ("ota", "binary", "deploy", "none"):
+        out.append("build.ships missing: ota, binary, deploy or none (what QA gets); `verdict.py ships qa.json` reads the diff")
+    elif b.get("base") and b.get("commit"):
+        try:
+            want, why = suggest_channel(b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd"))
+        except Exception:
+            want, why = None, []
+        if want == "binary" and b["ships"] == "ota" and not b.get("ships_reason"):
+            out.append(f"build.ships is ota but the diff needs a binary ({'; '.join(why)}); fix it or give build.ships_reason")
     if b.get("channel") == "local":
         # A local release build counts for Ready when it is the same build QA gets:
         # same commit, same env file, release config, same runtime as what ships.
         same = b.get("same_as") or {}
-        for k in ("env", "runtime", "config", "ships_as"):
+        for k in ("env", "runtime", "config"):
             if not same.get(k):
-                out.append(f"build.same_as.{k} missing: a local build counts for Ready only when it matches what QA installs (env, runtime, config, ships_as)")
-        if str(same.get("compare", "")).upper() != "SAME":
-            out.append("build.same_as.compare is not SAME: run `build_compare.py <QA artifact> <local artifact>` "
-                       "(wreck-it scripts) and record its verdict; a recipe that looks the same is not proof")
+                out.append(f"build.same_as.{k} missing: a local build counts for Ready only when it is made like QA's "
+                           f"(the CI env source, release config, the runtime QA's binary has)")
+        if same.get("compare") and str(same["compare"]).upper() != "SAME":
+            out.append(f"build.same_as.compare is {same['compare']}: build_compare.py found a difference from QA's artifact")
         if same.get("config") and str(same["config"]).lower() != "release":
             out.append("build.same_as.config is not release: debug and dev-server builds never count")
     if not qa.get("headline"):
@@ -401,8 +463,11 @@ def covers(entry, purpose, ticket):
     for e in [entry] + entry.get("history", [])[::-1]:
         if e.get("verdict") not in ("PASS", "WAIVED"):
             continue
-        if purpose == "resolve" and e.get("stage") not in ("ready", "release", "waived") and e.get("verdict") != "WAIVED":
-            continue
+        if purpose == "resolve" and e.get("verdict") != "WAIVED":
+            if e.get("stage") not in ("ready", "release"):
+                continue
+            if e.get("stage") == "ready" and not e.get("published"):
+                continue
         if ticket and ticket.lstrip("#") not in [t.lstrip("#") for t in e.get("tickets", [])] and e.get("tickets"):
             continue
         return True
@@ -486,7 +551,49 @@ def main():
     s.add_argument("--ticket", default="")
     s = sub.add_parser("waive"); s.add_argument("sha"); s.add_argument("--quote", required=True)
     s.add_argument("--ticket", action="append", default=[])
-    a = ap.parse_args()
+    s = sub.add_parser("ships"); s.add_argument("qa")
+    s = sub.add_parser("shipped"); s.add_argument("qa"); s.add_argument("--ref", default="")
+    s.add_argument("--quote", default="")
+    argv = sys.argv[1:]
+    cut = argv.index("--") if "--" in argv else len(argv)  # what follows -- goes to artifact_check.py as is
+    a = ap.parse_args(argv[:cut])
+    a.check_args = argv[cut + 1:]
+
+    if a.cmd == "ships":
+        qa = load_qa(a.qa)
+        b = qa.get("build") or {}
+        want, why = suggest_channel(b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd"))
+        print(want + "\n" + "\n".join(f"- {w}" for w in why))
+        return
+
+    if a.cmd == "shipped":
+        qa = load_qa(a.qa)
+        b = qa.get("build") or {}
+        sha = full_sha(b.get("commit", ""), cwd=(qa.get("proof") or {}).get("cwd"))
+        e = vload(sha)
+        if not e or e.get("verdict") != "PASS" or e.get("stage") != "ready":
+            sys.exit(f"no ready PASS for {sha[:10]}: `shipped` only marks a verified build as out")
+        rest = [x for x in a.check_args if x != "--"]
+        if rest:
+            chk = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "wreck-it", "scripts", "artifact_check.py")
+            r = subprocess.run(["python3", os.path.realpath(chk)] + rest, capture_output=True, text=True)
+            print(r.stdout.strip() + ("\n" + r.stderr.strip() if r.stderr.strip() else ""))
+            if r.returncode:
+                sys.exit("artifact_check failed: what QA would install is not the build that was verified")
+            pub = {"how": "artifact_check", "args": rest, "result": r.stdout.strip()[-2000:]}
+        elif a.ref == "none" and b.get("ships") == "none":
+            pub = {"how": "nothing to ship"}
+        elif a.ref and a.quote:
+            if not user_said(a.quote):
+                sys.exit("that quote is not in any message the user typed in the last 48h")
+            pub = {"how": "user", "ref": a.ref, "quote": a.quote}
+        else:
+            sys.exit("give artifact_check arguments after --, or --ref <build> --quote \"<the user's words saying it is out>\"")
+        pub["at"] = time.strftime("%FT%TZ", time.gmtime())
+        e["published"] = e.get("published", []) + [pub]
+        json.dump(e, open(vpath(sha), "w"), indent=1)
+        print(f"published recorded for {sha[:10]}: the ticket can move (check --for resolve)")
+        return
 
     if a.cmd == "prove":
         qa = load_qa(a.qa)
@@ -536,7 +643,8 @@ def main():
                  "tickets": [t["id"] for t in qa.get("tickets", [])], "qa": os.path.abspath(a.qa),
                  "verifier": a.verifier, "writer": qa.get("writer"), "issues": out, "at": time.strftime("%FT%TZ", time.gmtime())}
         vsave(sha, entry)
-        print("\n".join(f"- {x}" for x in out) or f"PASS ({a.stage})")
+        print("\n".join(f"- {x}" for x in out) or f"PASS ({a.stage})" +
+              (f"\nNext: {publish_step(qa.get('build') or {})}" if a.stage == "ready" else ""))
         sys.exit(1 if out else 0)
 
     if a.cmd == "check":

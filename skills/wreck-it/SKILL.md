@@ -93,18 +93,31 @@ Rules:
 
 ## Step 2: film
 
-The build: a local release build of the exact commit, made the way the QA build is made (same
-env file, release config, same runtime). It counts for merge and for Ready for Test, so nobody
-waits for an upload and a download. Record it in `build.same_as` (`env`, `runtime`, `config`,
-`ships_as`: "OTA on 6.2.8 (26)" or "CI binary"), and prove it before any clip:
-`$S/build_compare.py <QA's artifact> <local artifact>` must print SAME (native code, app config,
-hosts and tokens in the JS bundle), recorded as `same_as.compare`. Build with the same env source as
-CI (its env vault, not only the checked-in env files). Its version screen is the first thing in the
-first clip. Film once; after the publish, check the shipped artifact by script instead of
-refilming: `$S/artifact_check.py ota --url <manifest> --runtime <rt> --platform ios --channel <ch>`
-(runtime matches, `extra` not empty) or `$S/artifact_check.py binary <ipa|apk>` (version, build,
-bundle), then put the id it prints in `build.ref`. If the local build has OTA on, its version screen
-must show the embedded bundle, not a downloaded update. Platform-specific code (native, a platform branch)
+The build: a local release build of the exact commit, made the way the QA build is made (the CI env
+source, release config, the runtime QA's binary has). It counts for merge **and** for Ready for Test:
+the run never waits for an upload, so it does not stall overnight. Record it in `build.same_as` (`env`,
+`runtime`, `config`). Build with the same env source as CI (its env vault, not only the checked-in env
+files). Its version screen is the first thing in the first clip. If the local build has OTA on, its
+version screen must show the embedded bundle, not a downloaded update. When QA's artifact is already at
+hand, `$S/build_compare.py <QA's artifact> <local artifact>` is a cheap extra check; record its verdict in
+`same_as.compare` (anything but SAME fails the gate).
+
+What QA gets goes in `build.ships`: `ota`, `binary`, `deploy` or `none`. `verdict.py ships qa.json` reads
+the diff (native files, dependencies, an OTA library) and says which; the gate rejects `ota` when the diff
+needs a binary, unless `build.ships_reason` says why (an unchanged runtime fingerprint). Film once. After
+the ready PASS, publishing is a separate, scripted step, never a refilm:
+
+- `ota`: publish only if the user said so for this run, else ask. Then
+  `verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> --channel <ch>`
+  (artifact_check: runtime matches, `extra` not empty).
+- `binary`: tell the user a new binary is needed (version, build number, brands) and stop there. When
+  they upload it: `verdict.py shipped qa.json -- binary <ipa|apk>`, or, with no file at hand,
+  `--ref "TestFlight 6.2.8 (27)" --quote "<their words saying it is up>"`.
+- `deploy`: the same with the deploy id; `none`: `verdict.py shipped qa.json --ref none`.
+
+Moving the ticket (`check --for resolve`, the ticket hook) needs the ready PASS plus `shipped`.
+
+Platform-specific code (native, a platform branch)
 is filmed on every platform; shared logic is filmed once, and the other cell says
 `not filmed: shared JS, same code path`. A clip on a simulator or emulator is fine when the
 behaviour doesn't depend on hardware; push delivery, camera, biometrics, low RAM and real store
@@ -194,8 +207,9 @@ owners, blockers, risks). No other prose.
               "film_reason": "only when more than 3 cases are filmed: why a machine cannot check them"}],
  "headline": "One or two sentences on what is true now.",
  "platforms": ["ios", "android"],
- "build": {"version": "6.2.8 (24)", "channel": "ota|binary|deploy|local", "ref": "OTA group / build id",
-           "same_as": {"env": "brands/<brand>/.env, staging", "runtime": "6.2.8", "config": "release", "ships_as": "OTA on 6.2.8 (26)", "compare": "SAME"},
+ "build": {"version": "6.2.8 (24)", "channel": "local|ota|binary|deploy", "ref": "filled by shipped, or the QA build id",
+           "ships": "ota|binary|deploy|none", "ships_reason": "only when overriding `verdict.py ships`",
+           "same_as": {"env": "CI env vault, staging", "runtime": "6.2.8", "config": "release", "compare": "optional: SAME"},
            "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
            "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
  "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/worktree",
@@ -239,7 +253,9 @@ watcher run once. Keep one device per platform up for the whole batch. Split ver
 
 ## Unattended runs
 
-Keep a `decision-log`. Decide cheap things yourself and log them. A question only a person can
+A run that reaches the ready PASS is done for the night even when the build is not out yet: the comment
+and report are drafted, and the last message names the one thing the user does (publish the OTA, or build
+and upload binary X), then the `shipped` command that finishes it. Keep a `decision-log`. Decide cheap things yourself and log them. A question only a person can
 answer goes in `questions` and the run continues with the rest. A step stuck for 30 minutes is
 logged and skipped, not retried all night. Devices: ask `device-slot` before booting or building.
 

@@ -11,7 +11,8 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 | Gate | What `verdict.py record --stage …` requires |
 |---|---|
 | `merge` | `proof.log` from `verdict.py prove` at the commit on a clean tree, exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every case filmed by `film.py` (non-empty, unchanged since compose, `--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case |
-| `ready` | all of the above on the build QA installs, or a local release build that matches it (`build.same_as`: env, runtime, release config, ships_as), plus the handoff: scope fixed / not fixed, build (version, channel, ref, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language |
+| `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), `build.ships` (ota, binary, deploy, none) agreeing with the diff, plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language |
+| move the ticket | the ready PASS plus `verdict.py shipped`: artifact_check on the OTA or binary QA installs, or the user's own words that it is up. No refilm |
 
 Hooks call `verdict.py check <sha> --for merge|resolve [--ticket X]`. A PASS on an earlier commit
 still counts when nothing since touches the files of the fix.
@@ -50,7 +51,9 @@ Only for native code, payments, auth, data loss, or when the user asks: one fres
 
 ## 4. Act on the verdict
 
-- `PASS`: merge (with `sha=` pinned) or move the ticket, then post the comment from `report.py`.
+- `PASS`: merge (with `sha=` pinned). For the ticket: `record` prints the publish step. OTA: publish if
+  the user said so, else ask. New binary: tell the user what to build and stop; nothing else waits on
+  it. Once it is out, `verdict.py shipped`, then post the comment from `report.py` and move the ticket.
 - `ISSUES`: the writer fixes, adds a test that fails without the fix, pushes; the verifier reruns
   `prove`, refilms only the cases the fix touches plus Smoke, and records again.
 - Can't be verified: tell the user it is unverified. Only the user can skip the gate, in their own
