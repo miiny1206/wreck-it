@@ -524,7 +524,7 @@ def recover_swap(cwd):
     if head != sha:
         sys.exit(f"prove: an interrupted prove swapped files at {sha[:10]}, but HEAD is now {head[:10]} (a commit was "
                  f"made on top of base files?). Nothing touched. {manual}")
-    raw = subprocess.check_output(["git", "status", "--porcelain", "-z", "--untracked-files=all"], cwd=top, text=True)
+    raw = subprocess.check_output(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], cwd=top, text=True)
     dirty = {e[3:] for e in raw.split("\0") if len(e) > 3}
     other = sorted(dirty - set(paths))
     if other:
