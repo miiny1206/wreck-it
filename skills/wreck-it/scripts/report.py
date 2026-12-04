@@ -185,7 +185,7 @@ def page(qa, ticket=None):
     rows = []
     for r in pr.get("repro", []):
         rows.append(["Repro", E(r.get("test", "")), "fails on base, passes on head"])
-    for x in pr.get("techniques", []):
+    for x in [x for x in pr.get("techniques", []) if mine(x)]:
         rows.append([E(x.get("name", "")), E(x.get("target", "")),
                      E(f"{x.get('runs', '')} runs, {x.get('result', '')}".strip(", ")) + (f": {E(x['found'])}" if x.get("found") else "")])
     if mu:
@@ -240,7 +240,8 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     b = qa.get("build", {})
     pr = qa.get("proof", {})
     q = qa.get("qa", {})
-    hts = q.get("hand_tests", [])
+    mine = lambda x: not ticket or not x.get("ticket") or x.get("ticket") == ticket  # untagged items concern every ticket
+    hts = [h for h in q.get("hand_tests", []) if mine(h)]
     filmed, passed = counts(qa, cases)
     L = [(" ".join(mention(m) for m in mentions) + " ") if mentions else ""]
     L[0] += f"**{status}.** {qa.get('headline', '')}"
@@ -250,6 +251,8 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     L.append(f"- {len(cases)} cases, {filmed} videos ({' + '.join(PLAT.get(p, p) for p in plats(qa))}): "
              f"{passed}/{len(cases)} pass. Build {b.get('version', '')} ({b.get('channel', '')} {b.get('ref', '')}), "
              f"commit {b.get('commit', '')[:10]}." + (" Each row in the report links its videos." if qa.get("report_url") else ""))
+    if b.get("qa_build"):
+        L.append(f"- QA build: {b['qa_build']}.")
     for t in ts:
         if t.get("fixed"):
             L.append(f"- Fixed: {'; '.join(t['fixed'])}.")
@@ -270,7 +273,7 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     if mu and mu.get("score") is not None:
         bits.append(f"mutation {mu['score']}% on the changed files")
     if bits:
-        L.append(f"- Machine tests: {'; '.join(bits)}." + (f" Unit tests: {pr['suites']}." if pr.get("suites") else ""))
+        L.append(f"- Machine tests: {'; '.join(bits)}." + (f" Unit tests: {pr['suites']}." if pr.get("suites") and not ticket else ""))
     if qa.get("bugs_found"):
         L.append(f"- Found on the way: " + "; ".join(f"{x.get('bug')} ({x.get('status')})" for x in qa["bugs_found"]) + ".")
     L += ["", "| Case | Test case | Result | " + " | ".join(PLAT.get(p, p) for p in plats(qa)) + " |",
@@ -289,15 +292,15 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     for h in hts:
         L += ["", f"**{h['id']} ({h.get('device', '')})**: {h['steps']}", f"Expected: {h['expected']}"]
     extra = []
-    for s in qa.get("side_defects", []):
+    for s in [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]:
         extra.append(f"- Side defect: {s.get('what')} → {s.get('ticket')}")
-    for d in qa.get("dependencies", []):
+    for d in [x for x in qa.get("dependencies", []) if not ticket or x.get("for", ticket) == ticket]:  # its "ticket" names the dependency itself
         extra.append(f"- Depends on {d.get('ticket')} ({d.get('status')}){': ' + d['note'] if d.get('note') else ''}")
-    for x in qa.get("questions", []):
+    for x in [x for x in qa.get("questions", []) if mine(x)]:
         extra.append(f"- Question for {x.get('owner')}: {x.get('q')}" + (f" Answer: {x['answer']}" if x.get("answer") else " (open)"))
-    for r in qa.get("release_blockers", []):
+    for r in [x for x in qa.get("release_blockers", []) if mine(x)]:
         extra.append(f"- {r.get('item')}: {r.get('why')}")
-    for r in qa.get("risks", []):
+    for r in [x for x in qa.get("risks", []) if mine(x)]:
         extra.append(f"- Risk: {r.get('risk')}: {r.get('what')}")
     if extra:
         L += ["", "**Open before release / outside what QA tests:**"] + extra
