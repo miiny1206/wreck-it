@@ -43,8 +43,12 @@ and `clips/`. Team details (language, smoke list, hosts to stub, publisher) live
    a fix that covers only the listed examples is how QA reopened a ticket before.
 3. Write each case's **Expected** before running it, from the ticket, the design, the web store
    or a named decision-maker. An Expected written after watching the app is not an oracle.
-4. Anything only a person can decide goes in `questions` with that person's name, and is sent to
-   them now (ticket comment with a mention, or chat), not at handoff.
+4. Anything only a person can decide goes in `questions` with that person's name and an `audience`
+   (`qa`, `product`, `dev`, `customer`), and is sent to them now, not at handoff: a QA question on the
+   ticket, a product or customer question to its owner where they work (their channel, the PM). Only
+   `qa` questions go in the QA comment; the rest are on the report page. Something the machine or a
+   clip showed misbehaving (an SDK sending at the wrong time, a status set before the user answered) is
+   not a question: confirm it on the real system, then file it as a bug ticket in `side_defects`.
 5. Pick the cases. Budget: 10 per platform per ticket, usually fewer.
 
 | Kind | When | How many |
@@ -119,7 +123,12 @@ the ready PASS, publishing is a separate, scripted step, never a refilm:
 - `ota`: publish only if the user said so for this run, else ask. Then
   `verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> --channel <ch>`
   (artifact_check: runtime matches, `extra` not empty).
-- `binary`: tell the user a new binary is needed (version, build number, brands) and stop there. When
+- `binary`: before telling the user, run the store-signing preflight: every signed target in the diff (a
+  new app extension, a new bundle id, new entitlements) has its credentials bound in the build service
+  for the store distribution, checked the way CI checks them (frozen credentials, no prompt). A local
+  release build or a simulator never signs for the store, so it cannot catch this; a missing binding
+  once failed the CI store build after the ready PASS. The commands for this team's build service are
+  in `~/.config/wreck-it/`. Then tell the user a new binary is needed (version, build number, brands) and stop there. When
   they upload it: `verdict.py shipped qa.json -- binary <ipa|apk>`, or, with no file at hand,
   `--ref "TestFlight 6.2.8 (27)" --quote "<their words saying it is up>"`.
 - `deploy`: the same with the deploy id; `none`: `verdict.py shipped qa.json --ref none`.
@@ -155,10 +164,17 @@ $S/film.py compose $DIR/clips --video raw.mp4 --wire $DIR/wire.jsonl --hosts 'my
   --shows "..." --expected "..." --result Pass --build "6.2.8 (24) OTA 1a2b, commit abc1234"
 ```
 
+GETs of images, fonts, styles and media, and of file-only CDN hosts, are hidden by default (not with
+`--hosts`; `--exclude ''` shows them): they bury the requests that prove the fix. `--offset S` is how many seconds the recording started
+before `film.py start`. Small evidence (a notification icon, a badge count, a price) is unreadable at
+clip size: `--zoom x,y,w,h@t1-t2` (fractions of the recording, seconds of the clip) boxes it on the app
+and shows it enlarged in the lower half of the panel.
+
 Checks the script adds by itself, so nobody has to remember them: `--expect-count label==N` (or
 `<=N`) over a `--counter` fails the clip on a duplicate or missing request; every clip with `--wire`
 is scanned for plain http and secrets in URLs; `--flash` runs `visual_watch.py` and is required on
-the Smoke clip and every clip that starts with a cold start. A failed auto check with `--result
+the Smoke clip and every clip that starts with a cold start. A flash is a short (≤0.6 s) plain white or
+black run between frames with content; a screen that stays plain is printed as HOLD and does not fail. A failed auto check with `--result
 Pass` stops the compose.
 
 The gate reads the record `film.py compose` writes next to each clip (`clips/<case>-<platform>.json`):
@@ -200,18 +216,21 @@ field), and the owner of each open question. `--mention <user id>:<Name>` puts t
 
 Post `comment.md` on the ticket and move the status. The comment and the report are in the
 language set in `~/.config/wreck-it/config.json` (default English; the gate rejects other text when
-`language` is `en`). The comment says, in this order: mentions, status and the one-line headline; the
-report link if any; cases and videos with pass count and the build; what is fixed and what is not;
-**"QA only watches the videos"** or **"QA watches the videos and tests N cases by hand"** with their
-steps; the machine tests in one line; the case table with a video or `not filmed` per platform; then
-what is open before release (side defects with tickets, dependencies with status, questions with
-owners, blockers, risks). No other prose.
+`language` is `en`). The comment is short and only what QA acts on, in this order: mentions, status and
+what the ticket fixes; the build QA installs (`build.qa_build`); the report link; the machine proof in
+one line (repro, techniques by name, mutation %); **"QA only watches the videos"** or **"QA watches the
+videos and tests N cases by hand"**; setup; side defects filed; the case table with a video or `not
+filmed` per platform; the hand tests' steps; open questions for QA. Machine-test details, review
+findings, dependencies, signing, risks, release blockers, not-fixed items and questions for anyone else
+are on the report page, never in the comment. In a batch, each ticket's comment holds only its items
+(tag questions, risks and hand tests with `ticket`, dependencies and side defects with `for`).
 
 ## qa.json
 
 ```json
 {
- "tickets": [{"id": "APP-153", "kind": "bug", "title": "...", "fixed": ["..."],
+ "tickets": [{"id": "APP-153", "kind": "bug", "title": "...", "summary": "one or two sentences QA reads first",
+              "fixed": ["..."],
               "not_fixed": [{"item": "...", "ticket": "APP-170"}], "platform_note": "",
               "film_reason": "only when more than 3 cases are filmed: why a machine cannot check them"}],
  "headline": "One or two sentences on what is true now.",
@@ -220,6 +239,7 @@ owners, blockers, risks). No other prose.
            "ships": "ota|binary|deploy|none", "ships_reason": "only when overriding `verdict.py ships`",
            "same_as": {"env": "CI env vault, staging", "runtime": "6.2.8", "config": "release", "compare": "optional: SAME"},
            "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
+           "qa_build": "the build QA installs, filled when it is out: staging 6.2.8 (27), iOS and Android",
            "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
  "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/repo/subdir (mapped into the worktree)",
            "setup": "optional: runs once in the worktree before the tests", "clone": ["optional ignored paths to clone"],
@@ -232,14 +252,18 @@ owners, blockers, risks). No other prose.
            "suites": "app 412/412"},
  "cases": [{"id": "REPRO-01", "ticket": "APP-153", "kind": "Repro", "shows": "...", "expected": "...",
             "result": "Pass", "ios": "clips/REPRO-01-ios.mp4", "android": "not filmed: shared JS, same code path",
-            "note": "", "from_proof": "Edge only: the counterexample that showed the risk",
+            "note": "", "watch_note": "only what QA must know to read this video right (a relaunch by the driver)",
+            "stills": [{"src": "zoomed frame of evidence too small in the video", "caption": "status bar icon"}],
+            "from_proof": "Edge only: the counterexample that showed the risk",
             "caller": "Regression only: the other caller of the shared code"},
            {"id": "M-01", "ticket": "APP-153", "kind": "Machine", "shows": "...", "expected": "...",
             "covered_by": "the test in proof.command that checks it", "result": "Pass"}],
- "qa": {"setup": ["Switch the phone to Dutch"], "hand_tests": [{"id": "RD-1", "device": "iPhone",
+ "qa": {"setup": ["Switch the phone to Dutch", {"text": "Open the app once before the push", "ticket": "APP-153"}],
+        "hand_tests": [{"id": "RD-1", "device": "iPhone", "ticket": "APP-153",
         "steps": "...", "expected": "...", "why": "push delivery needs a real phone"}]},
- "questions": [{"q": "...", "owner": "a person's name", "answer": ""}],
- "side_defects": [{"what": "...", "ticket": "APP-171"}],
+ "questions": [{"q": "...", "owner": "a person's name", "audience": "qa|product|dev|customer",
+                "ticket": "APP-153", "answer": ""}],
+ "side_defects": [{"what": "...", "ticket": "APP-171", "for": "APP-153"}],
  "dependencies": [{"ticket": "APP-52", "status": "Need Info", "note": "..."}],
  "risks": [{"risk": "...", "what": "..."}],
  "release_blockers": [{"item": "publish package x", "why": "CI of every brand fails without it"}],
@@ -266,7 +290,8 @@ One `qa.json` with every ticket in `tickets` and `ticket` on each case. Build, s
 watcher run once. Keep one device per platform up for the whole batch. Split verifiers by area
 (cart, account, push), never one per ticket. `report.py html --ticket APP-153` and
 `report.py comment --ticket APP-153` give each ticket its own page and comment;
-`verdict.py check <sha> --for resolve --ticket APP-153` gates each one.
+`verdict.py check <sha> --for resolve --ticket APP-153` gates each one; several sessions on one
+commit each keep their own verdict, and `check` without `--ticket` needs every ticket on it to pass.
 
 ## Unattended runs
 

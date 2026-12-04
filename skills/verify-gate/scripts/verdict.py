@@ -413,6 +413,9 @@ def check_handoff(qa, out):
     for q in qa.get("questions", []):
         if not q.get("owner"):
             out.append(f"question '{q.get('q', '')[:50]}' has no owner (a person's name)")
+        if str(q.get("audience", "")).lower() not in ("qa", "product", "dev", "customer"):
+            out.append(f"question '{q.get('q', '')[:50]}' has no audience (qa, product, dev or customer): only qa "
+                       f"questions go in the QA comment; a defect the machine found is a side_defects ticket, not a question")
     for dep in qa.get("dependencies", []):
         if not dep.get("status"):
             out.append(f"dependency {dep.get('ticket')} without its status")
@@ -488,21 +491,56 @@ def user_said(quote):
     return None
 
 
-def covers(entry, purpose, ticket):
-    if not entry:
-        return False
-    for e in [entry] + entry.get("history", [])[::-1]:
-        if e.get("verdict") not in ("PASS", "WAIVED"):
-            continue
-        if purpose == "resolve" and e.get("verdict") != "WAIVED":
-            if e.get("stage") not in ("ready", "release"):
-                continue
-            if e.get("stage") == "ready" and not e.get("published"):
-                continue
-        if ticket and ticket.lstrip("#") not in [t.lstrip("#") for t in e.get("tickets", [])] and e.get("tickets"):
-            continue
+def records(entry):
+    """Every record of one sha, newest first (the file holds the latest; `history` the older ones)."""
+    return [entry] + entry.get("history", [])[::-1] if entry else []
+
+
+def ticket_ids(e):
+    return [t.lstrip("#") for t in e.get("tickets") or []]
+
+
+def decides(e, purpose):
+    """Whether this record settles `purpose`: a merge is settled by the latest merge record (or a later ready
+    PASS); a resolve by the latest ready or release record. A ready ISSUES never takes back a merge PASS."""
+    if e.get("verdict") == "WAIVED":
         return True
-    return False
+    if purpose == "merge":
+        return e.get("stage") == "merge" or (e.get("verdict") == "PASS" and e.get("stage") in ("ready", "release"))
+    return e.get("stage") in ("ready", "release")
+
+
+def passes(e, purpose):
+    if e.get("verdict") == "WAIVED":
+        return True
+    if e.get("verdict") != "PASS":
+        return False
+    return purpose == "merge" or e.get("stage") == "release" or bool(e.get("published"))
+
+
+def covers(entry, purpose, ticket):
+    """One sha can hold several sessions (a batch and a single ticket verified on the same commit). Each
+    ticket is settled by the newest record that names it (or names no ticket) and decides the purpose, so a
+    later session never hides an earlier one and a later ISSUES does supersede an older PASS. Without
+    --ticket every ticket recorded on the sha must pass."""
+    recs = records(entry)
+    want = [ticket.lstrip("#")] if ticket else sorted({t for e in recs for t in ticket_ids(e)}) or [""]
+    for t in want:
+        e = next((e for e in recs if decides(e, purpose) and (not t or not ticket_ids(e) or t in ticket_ids(e))), None)
+        if not e or not passes(e, purpose):
+            return False
+    return True
+
+
+def ready_record(entry, qa_path):
+    """The ready PASS that `shipped` marks: the newest one recorded from this qa.json, not just the newest on
+    the sha (another session on the same commit would otherwise get this build's publish)."""
+    mine = [e for e in records(entry) if e.get("stage") == "ready" and same_qa(e, qa_path)]
+    return mine[0] if mine and mine[0].get("verdict") == "PASS" else None
+
+
+def same_qa(e, qa_path):
+    return os.path.realpath(e.get("qa", "")) == os.path.realpath(qa_path)
 
 
 # A base run that dies loading the test (a helper the branch added and `files` forgot, a syntax error) is not
@@ -779,9 +817,10 @@ def main():
         qa = load_qa(a.qa)
         b = qa.get("build") or {}
         sha = full_sha(b.get("commit", ""), cwd=(qa.get("proof") or {}).get("cwd"))
-        e = vload(sha)
-        if not e or e.get("verdict") != "PASS" or e.get("stage") != "ready":
-            sys.exit(f"no ready PASS for {sha[:10]}: `shipped` only marks a verified build as out")
+        top = vload(sha)
+        e = ready_record(top, a.qa)
+        if not e:
+            sys.exit(f"no ready PASS from {a.qa} on {sha[:10]}: `shipped` only marks a verified build as out")
         rest = [x for x in a.check_args if x != "--"]
         if rest:
             chk = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "wreck-it", "scripts", "artifact_check.py")
@@ -799,8 +838,8 @@ def main():
         else:
             sys.exit("give artifact_check arguments after --, or --ref <build> --quote \"<the user's words saying it is out>\"")
         pub["at"] = time.strftime("%FT%TZ", time.gmtime())
-        e["published"] = e.get("published", []) + [pub]
-        json.dump(e, open(vpath(sha), "w"), indent=1)
+        e["published"] = e.get("published", []) + [pub]  # e is inside `top`, so this edits the right record
+        json.dump(top, open(vpath(sha), "w"), indent=1)
         print(f"published recorded for {sha[:10]}: the ticket can move (check --for resolve)")
         return
 
@@ -835,6 +874,11 @@ def main():
         entry = {"verdict": "ISSUES" if out else "PASS", "stage": a.stage, "sha": sha,
                  "tickets": [t["id"] for t in qa.get("tickets", [])], "qa": os.path.abspath(a.qa),
                  "verifier": a.verifier, "writer": qa.get("writer"), "issues": out, "at": time.strftime("%FT%TZ", time.gmtime())}
+        if entry["verdict"] == "PASS" and a.stage == "ready":  # same sha, same build: a re-record stays shipped
+            prev = next((e for e in records(vload(sha)) if e.get("stage") == "ready" and same_qa(e, a.qa)
+                         and e.get("published")), None)
+            if prev:
+                entry["published"] = prev["published"]
         vsave(sha, entry)
         print("\n".join(f"- {x}" for x in out) or f"PASS ({a.stage})" +
               (f"\nNext: {publish_step(qa.get('build') or {})}" if a.stage == "ready" else ""))

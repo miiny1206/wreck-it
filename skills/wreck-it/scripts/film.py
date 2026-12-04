@@ -17,7 +17,11 @@ After `record stop`:
   film.py compose <clips-dir> --video raw.mp4 --shows "..." --expected "..." --result Pass \
       --build "6.2.8 (24) OTA 1a2b, commit abc1234" [--wire wire.jsonl] [--hosts 'exponea|firebase'] \
       [--fields consent,action,email_id] [--counter bloomreach=exponea --counter firebase=firebase] \
-      [--offset 0.4] [--out <clips-dir>/<CASE>-<platform>.mp4]
+      [--offset 0.4] [--zoom 0.05,0.02,0.3,0.08@3-9] [--exclude REGEX] [--out <clips-dir>/<CASE>-<platform>.mp4]
+
+--offset: seconds the recording started BEFORE `film.py start` (agent-device prints the start time).
+--zoom: small evidence (a notification icon, a badge count) is unreadable at clip size; the inset shows it.
+Requests to image/font/CDN hosts are hidden by default (--exclude '' shows them).
 
 wire.jsonl comes from wire_log.py (a mitmdump addon). Needs ffmpeg (no drawtext/libass needed; text is
 drawn with Pillow). Exit 1 when the result is not a Pass, so a script can't miss a failing clip.
@@ -298,18 +302,47 @@ def file_sha256(p):
     return h.hexdigest()
 
 
+def parse_zoom(z, dur):
+    """x,y,w,h as fractions of the recording (0-1), optionally @t1-t2 in seconds of the clip."""
+    box, _, when = z.partition("@")
+    x, y, w, h = (float(v) for v in box.split(","))
+    if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 - x + 1e-9 and 0 < h <= 1 - y + 1e-9):
+        sys.exit(f"--zoom {z}: x,y,w,h are fractions of the recording and the box must fit inside it")
+    t1, t2 = (float(v) for v in when.split("-")) if when else (0.0, dur)
+    if w < 0.02 or h < 0.02 or not 0 <= t1 < t2:
+        sys.exit(f"--zoom {z}: the box must be at least 0.02 wide and high, and t1 < t2")
+    return x, y, w, h, t1, t2
+
+
+# Static files say nothing about the fix and bury the requests that do. Only GETs, the extension of the path
+# without its query, and CDN hosts that serve nothing but files; generic CDNs (CloudFront, Fastly) front APIs too.
+STATIC_PATH = re.compile(r"\.(png|jpe?g|gif|webp|avif|heic|svg|ico|bmp|woff2?|ttf|otf|eot|css|map|mp4|m3u8|webm|mp3)$", re.I)
+STATIC_HOST = re.compile(r"^(cdn|static|img|images|fonts)\d*\.|(^|\.)(cdn\.shopify\.com|shopifycdn\.net|cloudinary\.com|"
+                         r"imgix\.net|fonts\.googleapis\.com|fonts\.gstatic\.com|gravatar\.com)$", re.I)
+
+
+def static_request(w):
+    if str(w.get("method", "GET")).upper() not in ("GET", "HEAD"):
+        return False
+    path = w.get("path", "").split("?", 1)[0]
+    return bool(STATIC_PATH.search(path) or (STATIC_HOST.search(w.get("host", "")) and "/api" not in path))
+
+
 def compose(a):
     d = a.dir
     name = a.name or live(d)
     case, platform = name.rsplit("-", 1)
     meta = json.load(open(os.path.join(d, name + ".json")))
-    t0 = meta["t0"] + a.offset
+    t0 = meta["t0"] - a.offset  # the recording began `offset` seconds before `start`: video 0 is earlier
     events = [json.loads(l) for l in open(os.path.join(d, name + ".events.jsonl"))] if os.path.exists(
         os.path.join(d, name + ".events.jsonl")) else []
     vw, vh, dur = probe(a.video)
     app_w = int(round(vw * APP_H / vh / 2)) * 2
     W, H = app_w + PANEL_W, APP_H + BAR_H
     hosts = re.compile(a.hosts) if a.hosts else None
+    # auto: hide static GETs unless --hosts already picks what to show; '' shows all; else a regex over host+path
+    exclude = (static_request if a.exclude == "auto" and not hosts else None if a.exclude in ("auto", "")
+               else re.compile(a.exclude, re.I).search)
     counters = [(c.split("=", 1)[0], re.compile(c.split("=", 1)[1])) for c in a.counter]
     wires = []
     if a.wire and os.path.exists(a.wire):
@@ -323,29 +356,35 @@ def compose(a):
                 continue
             if hosts and not hosts.search(w.get("host", "")):
                 continue
+            if exclude and (exclude(w) if exclude is static_request else exclude(w.get("host", "") + w.get("path", ""))):
+                continue
             w["t"] = w["rel"] = max(0.0, rel)
             wires.append(w)
     wires.sort(key=lambda w: w["t"])
     for e in events:
         e["t"] = max(0.0, e["t"] - t0)
     keys = [k for k in (a.fields or "").split(",") if k]
-    # change points
+    # change points, exact (rounding could put a point just before its own event, which then shows a frame late)
     pts = {0.0}
     for e in events:
-        pts.add(round(e["t"], 2))
+        pts.add(e["t"])
     for w in wires:
-        pts.add(round(w["t"], 2))
-        pts.add(round(w["t"] + FLASH_S, 2))
+        pts.add(w["t"])
+        pts.add(w["t"] + FLASH_S)
     pts = sorted(p for p in pts if p < dur)
-    # merge points closer than 0.2 s
-    merged = []
+    # points closer than 0.2 s share one frame: it starts at the first and already shows the state of the
+    # last, so a step never waits for the next change point to appear
+    merged, at = [], []
     for p in pts:
         if not merged or p - merged[-1] >= 0.2:
             merged.append(p)
+            at.append(p)
+        else:
+            at[-1] = p
     tmp = tempfile.mkdtemp(prefix="film-")
     lst = []
     checks_all = []
-    for i, p in enumerate(merged):
+    for i, (start, p) in enumerate(zip(merged, at)):
         steps = [e for e in events if e["k"] == "step" and e["t"] <= p]
         checks = [e for e in events if e["k"] == "check" and e["t"] <= p]
         counts = {}
@@ -359,7 +398,7 @@ def compose(a):
         f = os.path.join(tmp, f"f{i:05d}.png")
         img.save(f)
         nxt = merged[i + 1] if i + 1 < len(merged) else dur
-        lst.append(f"file '{f}'\nduration {max(0.04, nxt - p):.3f}")
+        lst.append(f"file '{f}'\nduration {max(0.04, nxt - start):.3f}")
         checks_all = checks
     lst.append(f"file '{f}'")
     open(os.path.join(tmp, "list.txt"), "w").write("\n".join(lst) + "\n")
@@ -373,11 +412,27 @@ def compose(a):
     endf = os.path.join(tmp, "end.png")
     end.save(endf)
     out = a.out or os.path.join(d, f"{name}.mp4")
+    zooms = [parse_zoom(z, dur) for z in a.zoom]
+    n = len(zooms)
     fc = (f"[0:v]fps={FPS},format=yuv420p,setsar=1[c];"
-          f"[1:v]scale={app_w}:{APP_H},fps={FPS},format=yuv420p,setsar=1[app];"
-          f"[c][app]overlay=0:0:shortest=1,trim=duration={dur:.3f},setpts=PTS-STARTPTS[main];"
-          f"[2:v]fps={FPS},format=yuv420p,setsar=1,trim=duration={END_CARD_S}[end];"
-          f"[main][end]concat=n=2:v=1:a=0[v]")
+          f"[1:v]fps={FPS},setsar=1,split={n + 1}[raw]" + "".join(f"[zs{i}]" for i in range(n)) + ";"
+          f"[raw]scale={app_w}:{APP_H},format=yuv420p[app];")
+    # an inset: the region cut from the full-resolution recording, enlarged in the request panel, with the
+    # same region boxed on the app, while it is on screen
+    zw, zh = PANEL_W - 48, APP_H * 9 // 20  # the lower part of the panel: the requests above stay readable
+    for i, (x, y, w, h, t1, t2) in enumerate(zooms):
+        fc += (f"[zs{i}]crop=trunc(iw*{w}/2)*2:trunc(ih*{h}/2)*2:trunc(iw*{x}/2)*2:trunc(ih*{y}/2)*2,"
+               f"scale={zw}:{zh}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,"
+               f"pad=iw+8:ih+8:4:4:color=0xFFD65C[z{i}];")
+    fc += "[c][app]overlay=0:0:shortest=1[m0];"
+    for i, (x, y, w, h, t1, t2) in enumerate(zooms):
+        en = f"enable='between(t,{t1:.3f},{t2:.3f})'"
+        fc += (f"[m{i}]drawbox=x={int(x * app_w)}:y={int(y * APP_H)}:w={int(w * app_w)}:h={int(h * APP_H)}:"
+               f"color=0xFFD65C:t=5:{en}[b{i}];"
+               f"[b{i}][z{i}]overlay={app_w + 20}:{APP_H}-h-16:{en}[m{i + 1}];")
+    fc += (f"[m{n}]trim=duration={dur:.3f},setpts=PTS-STARTPTS[main];"
+           f"[2:v]fps={FPS},format=yuv420p,setsar=1,trim=duration={END_CARD_S}[end];"
+           f"[main][end]concat=n=2:v=1:a=0[v]")
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", os.path.join(tmp, "list.txt"),
            "-i", a.video, "-loop", "1", "-t", str(END_CARD_S), "-i", endf,
            "-filter_complex", fc, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
@@ -423,6 +478,11 @@ def main():
     s.add_argument("--wire")
     s.add_argument("--hosts", help="regex of hosts to show; default all")
     s.add_argument("--hosts-label")
+    s.add_argument("--exclude", default="auto", help="regex over host+path of requests to hide; default (auto, off "
+                   "with --hosts): GETs of images, fonts, styles, media and file-only CDN hosts; '' shows everything")
+    s.add_argument("--zoom", action="append", default=[], metavar="x,y,w,h[@t1-t2]",
+                   help="enlarge this region of the recording (fractions 0-1) in the panel, boxed on the app, "
+                        "from t1 to t2 s (default the whole clip); for small key evidence (an icon, a badge)")
     s.add_argument("--fields", help="comma list of body keys to print under a request")
     s.add_argument("--counter", action="append", default=[], help="label=regex over host+path, counted live")
     s.add_argument("--offset", type=float, default=0.0, help="seconds the recording started before `start`")

@@ -61,6 +61,26 @@ def cases_of(qa, ticket):
     return [c for c in qa.get("cases", []) if not ticket or one or c.get("ticket") == ticket]
 
 
+def for_ticket(ticket):
+    """Items tagged with another ticket are dropped; untagged items concern every ticket. A technique may
+    list several tickets in `tickets`."""
+    def mine(x):
+        if not ticket:
+            return True
+        tags = ([x["ticket"]] if x.get("ticket") else []) + list(x.get("tickets") or [])
+        return not tags or ticket in tags
+    return mine
+
+
+AUDIENCES = ("qa", "product", "dev", "customer")
+
+
+def audience(x):
+    """Who a question is for. Only `qa` questions go in the ticket comment; the rest go to their owner and
+    the report. A question without an audience is treated as not for QA."""
+    return str(x.get("audience", "")).lower()
+
+
 def plats(qa):
     return qa.get("platforms", ["ios", "android"])
 
@@ -94,6 +114,7 @@ def page(qa, ticket=None):
     cases = cases_of(qa, ticket)
     b = qa.get("build", {})
     pr = qa.get("proof", {})
+    mine = for_ticket(ticket)
     title = " + ".join(t["id"] for t in ts) + ": " + (ts[0].get("title", "") if len(ts) == 1 else "QA report")
     filmed, passed = counts(qa, cases)
     s = [f'<x-section heading="Summary"><p>{E(qa.get("headline", ""))}</p>',
@@ -156,7 +177,7 @@ def page(qa, ticket=None):
     hts = q.get("hand_tests", [])
     body = []
     if q.get("setup"):
-        body.append("<p>Setup:</p><ul>" + "".join(f"<li>{E(x)}</li>" for x in q["setup"]) + "</ul>")
+        body.append("<p>Setup:</p><ul>" + "".join(f"<li>{E(x)}</li>" for x in setup_of(q, mine)) + "</ul>")
     if hts:
         for h in hts:
             body.append(f'<x-card heading="{E(h["id"])}: {E(h.get("device", ""))}"><p>{E(h["steps"])}</p>'
@@ -206,8 +227,8 @@ def page(qa, ticket=None):
     sect("side_defects", "Side defects", ["What", "Ticket"], lambda x: [E(x.get("what", "")), E(x.get("ticket", ""))])
     sect("dependencies", "Depends on", ["Ticket", "Status", "Note"],
          lambda x: [E(x.get("ticket", "")), E(x.get("status", "")), E(x.get("note", ""))])
-    sect("questions", "Open questions", ["Question", "Owner", "Answer"],
-         lambda x: [E(x.get("q", "")), E(x.get("owner", "")), E(x.get("answer") or "open")])
+    sect("questions", "Open questions", ["Question", "For", "Owner", "Answer"],
+         lambda x: [E(x.get("q", "")), E(audience(x) or "?"), E(x.get("owner", "")), E(x.get("answer") or "open")])
 
     KIT = _kit_url()
     return f"""<!doctype html>
@@ -234,48 +255,63 @@ def needs_report(qa):
             or bool(qa.get("release_blockers")) or len(qa.get("bugs_found", [])) > 2 or len(qa.get("tickets", [])) > 1)
 
 
+def setup_of(q, mine):
+    """Setup items are strings (every ticket) or {"text", "ticket"} (one ticket of a batch)."""
+    return [x if isinstance(x, str) else x.get("text", "") for x in q.get("setup", [])
+            if isinstance(x, str) or mine(x)]
+
+
+def proof_line(pr, mine):
+    """One line: what the machine proved, by name. Details are on the report page."""
+    bits = []
+    reps = [x for x in pr.get("repro", []) if mine(x)]
+    if reps:
+        bits.append("repro test red on base, green on head" + (f" ({len(reps)})" if len(reps) > 1 else ""))
+    runs = {}  # one entry per technique name, in order; run counts only where they mean something (> 1)
+    for x in [x for x in pr.get("techniques", []) if mine(x)]:
+        try:
+            r = int(float(x.get("runs") or 0))
+        except (TypeError, ValueError):
+            r = 0
+        runs.setdefault(str(x.get("name")), []).extend([str(r)] if r > 1 else [])
+    bits += [n + (f" ({' + '.join(rs)} runs)" if rs else "") for n, rs in runs.items()]
+    mu = pr.get("mutation")
+    if mu and mu.get("score") is not None:
+        bits.append(f"mutation {mu['score']}%")
+    return "; ".join(bits)
+
+
 def comment(qa, ticket=None, status="Ready for Test", mentions=()):
+    """What QA reads on the ticket, short: status, what is fixed, the build, the report link, one proof line,
+    the case table with players, hand tests and questions for QA. Everything else (machine-test details,
+    review findings, dependencies, signing, risks, not fixed) is on the report page."""
     ts = tickets_of(qa, ticket)
     cases = cases_of(qa, ticket)
     b = qa.get("build", {})
-    pr = qa.get("proof", {})
     q = qa.get("qa", {})
-    mine = lambda x: not ticket or not x.get("ticket") or x.get("ticket") == ticket  # untagged items concern every ticket
+    mine = for_ticket(ticket)
     hts = [h for h in q.get("hand_tests", []) if mine(h)]
-    filmed, passed = counts(qa, cases)
+    one = ticket or len(ts) == 1
+    summary = " ".join(t["summary"] for t in ts if t.get("summary"))  # one or two sentences for QA
+    fixed = "; ".join(f for t in ts for f in t.get("fixed", []))
     L = [(" ".join(mention(m) for m in mentions) + " ") if mentions else ""]
-    L[0] += f"**{status}.** {qa.get('headline', '')}"
+    L[0] += f"**{status}.** " + (summary if summary and one else f"Fixed: {fixed}." if fixed and one
+                                 else qa.get("headline", ""))
     L.append("")
+    L.append(f"- Build: {b['qa_build']}." if b.get("qa_build") else
+             f"- Build: {b.get('version', '')} ({b.get('channel', '')} {b.get('ref', '')}), commit {b.get('commit', '')[:10]}.")
     if qa.get("report_url"):
-        L.append(f"- QA report: {qa['report_url']}")
-    L.append(f"- {len(cases)} cases, {filmed} videos ({' + '.join(PLAT.get(p, p) for p in plats(qa))}): "
-             f"{passed}/{len(cases)} pass. Build {b.get('version', '')} ({b.get('channel', '')} {b.get('ref', '')}), "
-             f"commit {b.get('commit', '')[:10]}." + (" Each row in the report links its videos." if qa.get("report_url") else ""))
-    if b.get("qa_build"):
-        L.append(f"- QA build: {b['qa_build']}.")
-    for t in ts:
-        if t.get("fixed"):
-            L.append(f"- Fixed: {'; '.join(t['fixed'])}.")
-        for n in t.get("not_fixed", []):
-            L.append(f"- Not in this change: {n.get('item')}" + (f" → {n['ticket']}" if n.get("ticket") else f" ({n.get('why', '')})"))
-    if hts:
-        L.append(f"- **QA watches the videos and tests {len(hts)} case{'s' if len(hts) > 1 else ''} by hand** (steps below).")
-    else:
-        L.append("- **QA only watches the videos.** No hand test needed.")
-    if q.get("setup"):
-        L.append(f"- Setup: {'; '.join(q['setup'])}.")
-    bits = []
-    if pr.get("repro"):
-        bits.append("repro test fails on base and passes on head")
-    for x in pr.get("techniques", []):
-        bits.append(f"{x.get('name')} on {x.get('target')}" + (f" ({x['runs']} runs)" if x.get("runs") else ""))
-    mu = pr.get("mutation")
-    if mu and mu.get("score") is not None:
-        bits.append(f"mutation {mu['score']}% on the changed files")
-    if bits:
-        L.append(f"- Machine tests: {'; '.join(bits)}." + (f" Unit tests: {pr['suites']}." if pr.get("suites") and not ticket else ""))
-    if qa.get("bugs_found"):
-        L.append(f"- Found on the way: " + "; ".join(f"{x.get('bug')} ({x.get('status')})" for x in qa["bugs_found"]) + ".")
+        L.append(f"- Report (machine tests, review, dependencies): {qa['report_url']}")
+    line = proof_line(qa.get("proof", {}), mine)
+    if line:
+        L.append(f"- Machine proof: {line}.")
+    L.append(f"- **QA watches the videos and tests {len(hts)} case{'s' if len(hts) > 1 else ''} by hand** (below)."
+             if hts else "- **QA only watches the videos.**")
+    setup = setup_of(q, mine)
+    if setup:
+        L.append(f"- Setup: {'; '.join(x.rstrip('. ') for x in setup)}.")
+    for x in [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]:
+        L.append(f"- Side defect filed: {x.get('ticket')} ({x.get('what')}).")
     L += ["", "| Case | Test case | Result | " + " | ".join(PLAT.get(p, p) for p in plats(qa)) + " |",
           "|---|---|---|" + "---|" * len(plats(qa))]
     for c in cases:
@@ -286,24 +322,35 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
                 cells.append(f"![{c['id']}-{p}]({v})")
             elif v and v.startswith("http"):
                 cells.append(f"[video]({v})")
-            else:
-                cells.append(os.path.basename(v) if v else "not filmed")
+            elif v:
+                cells.append(os.path.basename(v))
+            elif str(c.get("kind", "")).lower() == "machine":
+                cells.append("machine test")
+            else:  # a short reason saves QA asking why; a long one is on the report page
+                _, why = cell(qa, c, p)
+                cells.append(f"not filmed ({why})" if why and len(why) <= 40 else "not filmed")
         L.append(f"| {c['id']} | {c.get('shows', '')} | {c.get('result', '')} | " + " | ".join(cells) + " |")
+    for c in cases:  # what QA must know to read a video right, and stills of evidence too small in the video
+        if c.get("watch_note"):
+            L += ["", f"{c['id']}: {c['watch_note']}"]
+        for st in c.get("stills", []):
+            L += ["", f"{c['id']}, {st.get('caption', 'still')}:", "", f"![{c['id']} still]({st['src']})"]
     for h in hts:
         L += ["", f"**{h['id']} ({h.get('device', '')})**: {h['steps']}", f"Expected: {h['expected']}"]
-    extra = []
-    for s in [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]:
-        extra.append(f"- Side defect: {s.get('what')} → {s.get('ticket')}")
-    for d in [x for x in qa.get("dependencies", []) if not ticket or x.get("for", ticket) == ticket]:  # its "ticket" names the dependency itself
-        extra.append(f"- Depends on {d.get('ticket')} ({d.get('status')}){': ' + d['note'] if d.get('note') else ''}")
-    for x in [x for x in qa.get("questions", []) if mine(x)]:
-        extra.append(f"- Question for {x.get('owner')}: {x.get('q')}" + (f" Answer: {x['answer']}" if x.get("answer") else " (open)"))
-    for r in [x for x in qa.get("release_blockers", []) if mine(x)]:
-        extra.append(f"- {r.get('item')}: {r.get('why')}")
-    for r in [x for x in qa.get("risks", []) if mine(x)]:
-        extra.append(f"- Risk: {r.get('risk')}: {r.get('what')}")
-    if extra:
-        L += ["", "**Open before release / outside what QA tests:**"] + extra
+    qs = [x for x in qa.get("questions", []) if mine(x) and audience(x) == "qa" and not x.get("answer")]
+    if qs:
+        L += ["", "**Questions for QA:**"] + [f"- {x.get('q')}" for x in qs]
+    if not qa.get("report_url"):  # no page to hold the rest: keep it, short, at the end
+        rest = [f"- Not in this change: {n.get('item')}" + (f" → {n['ticket']}" if n.get("ticket") else f" ({n.get('why', '')})")
+                for t in ts for n in t.get("not_fixed", [])]
+        rest += [f"- Depends on {d.get('ticket')} ({d.get('status')})" for d in qa.get("dependencies", [])
+                 if not ticket or d.get("for", ticket) == ticket]
+        rest += [f"- Question for {x.get('owner')} ({audience(x) or '?'}): {x.get('q')}" for x in qa.get("questions", [])
+                 if mine(x) and audience(x) != "qa" and not x.get("answer")]
+        rest += [f"- Before release: {r.get('item')}: {r.get('why')}" for r in qa.get("release_blockers", []) if mine(r)]
+        rest += [f"- Risk: {r.get('risk')}: {r.get('what')}" for r in qa.get("risks", []) if mine(r)]
+        if rest:
+            L += ["", "**Not for QA to test:**"] + rest
     return "\n".join(L) + "\n"
 
 

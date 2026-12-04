@@ -340,6 +340,47 @@ class Checks(Gate):
     def record(self, stage="ready", verifier="agent-fresh"):
         return self.run_v("record", self.qa_path, "--stage", stage, "--verifier", verifier)
 
+    def test_two_sessions_on_one_sha_each_ticket_keeps_its_verdict(self):
+        """A batch and a single ticket verified on the same merge commit: the later session must not hide the
+        earlier one, and `shipped` must mark the session it was given, not just the newest record."""
+        self.proven()
+        a = self.qa_path
+        self.assertEqual(self.record("merge").returncode, 0)
+        self.assertEqual(self.record("ready").returncode, 0)
+        b_dir = os.path.join(self.tmp, "qa2")
+        shutil.copytree(os.path.join(self.tmp, "qa"), b_dir)
+        b = os.path.join(b_dir, "qa.json")
+        q = json.load(open(b))
+        q["tickets"] = [{"id": "APP-2", "kind": "bug", "fixed": "other"}]
+        for x in q["proof"]["repro"]:
+            x["ticket"] = "APP-2"
+        q["proof"]["techniques"][0]["tickets"] = ["APP-2"]
+        q["proof"]["log"] = os.path.join(self.tmp, "qa", "proof.log")
+        json.dump(q, open(b, "w"))
+        for st in ("merge", "ready"):
+            r = self.run_v("record", b, "--stage", st, "--verifier", "agent-fresh")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        chk = lambda *x: self.run_v("check", self.head, *x).returncode
+        self.assertEqual(chk("--ticket", "APP-1"), 0, "the batch's merge PASS sits under the later session")
+        self.assertEqual(chk(), 0)
+        self.say("A is on testflight")
+        r = self.run_v("shipped", a, "--ref", "TF 1", "--quote", "A is on testflight")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(chk("--for", "resolve", "--ticket", "APP-1"), 0, "shipped marked the wrong session")
+        self.assertNotEqual(chk("--for", "resolve", "--ticket", "APP-2"), 0)
+        self.assertNotEqual(chk("--for", "resolve"), 0, "without --ticket every ticket on the sha must pass")
+        self.say("B is on testflight")
+        self.assertEqual(self.run_v("shipped", b, "--ref", "TF 1", "--quote", "B is on testflight").returncode, 0)
+        self.assertEqual(chk("--for", "resolve"), 0)
+        # recording the same ready PASS again on the same sha keeps it shipped
+        self.assertEqual(self.run_v("record", a, "--stage", "ready", "--verifier", "agent-fresh").returncode, 0)
+        self.assertEqual(chk("--for", "resolve", "--ticket", "APP-1"), 0, "a re-record withdrew the resolve")
+        # a later ISSUES for APP-1 at merge supersedes its older merge PASS
+        self.proven_issue = self.run_v("record", a, "--stage", "merge", "--verifier", "agent-writer")
+        self.assertNotEqual(self.proven_issue.returncode, 0)
+        self.assertNotEqual(chk("--ticket", "APP-1"), 0, "an older PASS must not outlive a later ISSUES")
+        self.assertEqual(chk("--ticket", "APP-2"), 0)
+
     def test_writer_cannot_verify(self):
         self.proven()
         self.assert_issue(self.record(verifier="agent-writer"), "the verifier is the writer")
@@ -378,6 +419,10 @@ class Checks(Gate):
         self.proven()
         self.qa(cases__0__ios="not filmed")
         self.assert_issue(self.record("merge"), "needs its reason")
+
+    def test_question_needs_audience(self):
+        self.proven(questions=[{"q": "Should the icon be white?", "owner": "Product"}])
+        self.assert_issue(self.record("ready"), "has no audience")
 
     def test_no_smoke(self):
         self.proven()
@@ -501,8 +546,151 @@ class Invariant(Gate):
                 self.assert_clean_after(before)
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+REPORT = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "report.py")
+
+
+class Report(Gate):
+    """The ticket comment is what QA reads: short, only that ticket's items, only questions for QA."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["WRECKIT_KIT_URL"] = "https://kit.example"
+        self.std_repo()
+        self.qa(qa={"hand_tests": [], "setup": ["Use any phone", {"text": "APP-2 setup only", "ticket": "APP-2"}]},
+                tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["empty input no longer crashes"],
+                          "not_fixed": [{"item": "old cache", "why": "separate"}]},
+                         {"id": "APP-2", "kind": "task", "fixed": ["other thing"]}],
+                questions=[{"q": "Which device do you test on?", "owner": "QA", "audience": "qa", "ticket": "APP-1"},
+                           {"q": "Should the icon be white?", "owner": "Product", "audience": "product", "ticket": "APP-1"},
+                           {"q": "APP-2 only question", "owner": "QA", "audience": "qa", "ticket": "APP-2"}],
+                dependencies=[{"ticket": "APP-9", "status": "done", "for": "APP-1"}],
+                risks=[{"risk": "first tap", "what": "slow", "ticket": "APP-1"}],
+                proof__techniques=[{"name": "property", "runs": 200, "result": "pass", "tickets": ["APP-1"]},
+                                   {"name": "fuzz", "runs": 50, "result": "pass", "tickets": ["APP-2"]}],
+                proof__mutation={"score": 91, "total": 40, "killed": 37})
+
+    def rep(self, *a):
+        return subprocess.run([sys.executable, REPORT, *a], capture_output=True, text=True, env=self.env)
+
+    def test_comment_is_lean_and_per_ticket(self):
+        q = json.load(open(self.qa_path))
+        q["report_url"] = "https://r.example/x"
+        json.dump(q, open(self.qa_path, "w"))
+        r = self.rep("comment", self.qa_path, "--ticket", "APP-1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = open(r.stdout.strip()).read()
+        self.assertIn("Fixed: empty input no longer crashes.", out)
+        self.assertIn("Machine proof: repro test red on base, green on head; property (200 runs); mutation 91%.", out)
+        self.assertIn("Which device do you test on?", out)
+        self.assertIn("Use any phone", out)
+        for gone in ("Should the icon be white?", "APP-2 only question", "fuzz", "APP-9", "first tap", "old cache",
+                     "APP-2 setup only"):
+            self.assertNotIn(gone, out, gone + " belongs on the report page or another ticket")
+
+    def test_summary_and_stills(self):
+        q = json.load(open(self.qa_path))
+        q["tickets"][0]["summary"] = "Empty input works again."
+        q["cases"][0]["stills"] = [{"src": "/api/v3/attachments/1/content", "caption": "zoom"}]
+        q["cases"][0]["watch_note"] = "the driver relaunched the app"
+        q["cases"][0]["ticket"] = "APP-1"
+        json.dump(q, open(self.qa_path, "w"))
+        out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
+        self.assertIn("**Ready for Test.** Empty input works again.", out)
+        self.assertNotIn("Fixed: empty input", out)
+        self.assertIn("![C1 still](/api/v3/attachments/1/content)", out)
+        self.assertIn("C1: the driver relaunched the app", out)
+
+    def test_without_a_report_page_nothing_is_lost(self):
+        out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
+        for kept in ("Should the icon be white?", "APP-9", "first tap", "old cache"):
+            self.assertIn(kept, out, kept + " has no report page to live on")
+        self.assertNotIn("APP-2 only question", out)
+
+    def test_html_renders_per_ticket(self):
+        out = os.path.join(self.tmp, "r.html")
+        r = self.rep("html", self.qa_path, "--ticket", "APP-1", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        page = open(out).read()
+        self.assertIn("Should the icon be white?", page)
+        self.assertIn("property", page)
+
+
+SCRIPTS = os.path.join(HERE, "..", "skills", "wreck-it", "scripts")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class Film(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="film-")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+
+    def ff(self, out, *parts):
+        ins = []
+        for src, dur in parts:
+            ins += ["-f", "lavfi", "-i", f"{src}s=360x780:r=30:d={dur}"]
+        n = len(parts)
+        sh("ffmpeg", "-v", "error", *ins, "-filter_complex",
+           "".join(f"[{i}]" for i in range(n)) + f"concat=n={n}:v=1,format=yuv420p", "-y", out)
+
+    def test_flash_is_short_and_between_content_a_plain_screen_is_not(self):
+        v = os.path.join(self.d, "a.mp4")
+        self.ff(v, ("color=c=black:", 0.5), ("testsrc2=", 1), ("color=c=white:", 0.1), ("testsrc2=", 1), ("color=c=white:", 2))
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "visual_watch.py"), v], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(r.stdout.count("FLASH"), 1, r.stdout)
+        self.assertEqual(r.stdout.count("HOLD"), 2, r.stdout)
+
+    def test_white_flash_between_light_screens(self):
+        v = os.path.join(self.d, "light.mp4")
+        sh("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c=0xEEEEEE:s=360x780:r=30:d=1",
+           "-f", "lavfi", "-i", "color=c=white:s=360x780:r=30:d=0.1",
+           "-f", "lavfi", "-i", f"color=c=0xEEEEEE:s=360x780:r=30:d=1", "-filter_complex",
+           "[0]drawbox=x=0:y=300:w=360:h=24:color=black:t=fill[a];[2]drawbox=x=0:y=300:w=360:h=24:color=black:t=fill[c];"
+           "[a][1][c]concat=n=3:v=1,format=yuv420p", "-y", v)
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "visual_watch.py"), v], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_static_filter_keeps_api_requests(self):
+        # the filter alone, without Pillow: the block between its comment and compose()
+        src = open(os.path.join(SCRIPTS, "film.py")).read()
+        ns = {"re": __import__("re")}
+        exec(src[src.index("# Static files"):src.index("def compose(a):")], ns)
+        hide = ns["static_request"]
+        for w in [{"method": "GET", "host": "cdn.shopify.com", "path": "/s/files/a.png?v=1"},
+                  {"method": "GET", "host": "x.myshopify.com", "path": "/cdn/shop/a.webp"},
+                  {"method": "GET", "host": "fonts.gstatic.com", "path": "/s/a"}]:
+            self.assertTrue(hide(w), w)
+        for w in [{"method": "GET", "host": "d1abc.cloudfront.net", "path": "/api/v1/cart"},
+                  {"method": "GET", "host": "api.x.com", "path": "/v1/img?src=a.png"},
+                  {"method": "GET", "host": "cdn.jm.com", "path": "/api/config"},
+                  {"method": "POST", "host": "api.x.com", "path": "/v1/upload/avatar.jpg"},
+                  {"method": "POST", "host": "api.exponea.com", "path": "/track/v2/projects/p/customers/events"},
+                  {"method": "POST", "host": "x.myshopify.com", "path": "/api/2025-01/graphql.json"}]:
+            self.assertFalse(hide(w), w)
+
+    @unittest.skipUnless(shutil.which("uv"), "needs uv (film.py is a uv script)")
+    def test_compose_hides_cdn_requests_and_takes_offset_before_start(self):
+        v = os.path.join(self.d, "raw.mp4")
+        self.ff(v, ("testsrc2=", 3))
+        clips = os.path.join(self.d, "clips")
+        os.makedirs(clips)
+        t0 = time.time()
+        json.dump({"case": "C1", "platform": "ios", "t0": t0}, open(os.path.join(clips, "C1-ios.json"), "w"))
+        open(os.path.join(clips, ".current"), "w").write("C1-ios")
+        wire = os.path.join(self.d, "wire.jsonl")
+        with open(wire, "w") as f:
+            # the recording began 1 s before `start`: a request 0.5 s before `start` is at 0.5 s in the video
+            f.write(json.dumps({"ts": t0 - 0.5, "method": "POST", "status": 200, "host": "api.x.com", "path": "/e"}) + "\n")
+            f.write(json.dumps({"ts": t0 + 0.2, "method": "GET", "status": 200, "host": "cdn.shopify.com",
+                                "path": "/s/a.png"}) + "\n")
+        r = subprocess.run(["uv", "run", "-q", "--script", os.path.join(SCRIPTS, "film.py"), "compose", clips,
+                            "--video", v, "--shows", "s", "--expected", "e", "--result", "Pass", "--build", "b",
+                            "--wire", wire, "--offset", "1", "--zoom", "0.1,0.1,0.3,0.1@0.5-2"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = json.load(open(os.path.join(clips, "C1-ios.json")))
+        self.assertEqual(m["requests"], 1, "the API request is in the clip, the CDN image is not")
 
 
 ENVC = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "env_compare.py")
@@ -541,3 +729,7 @@ class EnvCompare(unittest.TestCase):
         r = subprocess.run([sys.executable, ENVC, fa, "cmd:printf 'A=1\\nBUILD_NUMBER=27\\n'", "--ignore", "^BUILD_"],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
