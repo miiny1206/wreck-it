@@ -10,7 +10,7 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 
 | Gate | What `verdict.py record --stage …` requires |
 |---|---|
-| `merge` | `proof.log` from `verdict.py prove` at the commit on a clean tree, exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every case filmed by `film.py` (non-empty, unchanged since compose, `--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case |
+| `merge` | `proof.log` from `verdict.py prove` (a throwaway worktree of the commit, never your tree), exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every case filmed by `film.py` (non-empty, unchanged since compose, `--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case |
 | `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), `build.ships` (ota, binary, deploy, none) agreeing with the diff, plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language |
 | move the ticket | the ready PASS plus `verdict.py shipped`: artifact_check on the OTA or binary QA installs, or the user's own words that it is up. No refilm |
 
@@ -20,7 +20,8 @@ still counts when nothing since touches the files of the fix.
 ## 1. Freeze
 
 Commit and push the change. `build.commit` in `qa.json` is that SHA; `build.base` is where the
-branch started. A dirty tree makes `prove` exit 2.
+branch started. `prove` checks that commit out on its own, so an uncommitted fix or test is simply
+not there: commit first.
 
 ## 2. One fresh verifier
 

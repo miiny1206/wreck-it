@@ -1,0 +1,22 @@
+name: test
+on:
+  push:
+  pull_request:
+jobs:
+  verdict:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Regression suite
+        run: python3 -W ignore::ResourceWarning -m unittest discover -s tests -v
+      - name: Randomized invariant, more rounds
+        env:
+          SEED: ${{ github.run_number }}
+          ROUNDS: "40"
+        run: python3 -W ignore::ResourceWarning tests/test_verdict.py -v Invariant

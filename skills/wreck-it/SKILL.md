@@ -83,8 +83,7 @@ Rules:
   that dies loading the test (missing module, syntax error, no tests found) is `error`, not `fail`. List
   the test's helpers in `files` too. `prove` runs it on head, then with every file the branch changed
   except those test files put back to `build.base` (in a batch, `fix_files` limits that to this ticket's
-  fix), and writes both results to `proof.log`. Nobody types `base: fail`; the gate reads the log. A
-  prove killed mid-swap is undone by the next prove; don't build in that worktree while it runs.
+  fix), and writes both results to `proof.log`. Nobody types `base: fail`; the gate reads the log.
 - A property or model test records its run count and seed. A failure keeps its shrunk
   counterexample; that case becomes an Edge clip and a fixed example test.
 - Mutation: every survivor is killed by a new test or explained (equivalent, logging only).
@@ -92,7 +91,11 @@ Rules:
   and a line in `bugs_found`.
 - All of it runs from one command, `proof.command`. The verifier runs `python3 $V prove qa.json`,
   which writes `proof.log` with the commit and exit code. The writer's own test runs do not count.
-  It refuses a dirty tree, untracked files included: a test that is not committed proves nothing.
+  `prove` never runs in your tree: it checks `build.commit` out into a throwaway git worktree,
+  clones the ignored deps it needs copy-on-write (`node_modules` dirs, `.env*`, plus `proof.clone`),
+  runs `proof.setup` if given (codegen, building workspace packages), then the command and each repro,
+  and deletes the worktree. Only what is committed is proven; your open files are never touched.
+  Commands are relative to `proof.cwd`; one that names a path inside your tree is refused.
 
 ## Step 2: film
 
@@ -100,7 +103,10 @@ The build: a local release build of the exact commit, made the way the QA build 
 source, release config, the runtime QA's binary has). It counts for merge **and** for Ready for Test:
 the run never waits for an upload, so it does not stall overnight. Record it in `build.same_as` (`env`,
 `runtime`, `config`). Build with the same env source as CI (its env vault, not only the checked-in env
-files). Its version screen is the first thing in the first clip. If the local build has OTA on, its
+files), and prove it before the first clip: `$S/env_compare.py <env the local build used> cmd:<CI's env
+pull>` must print SAME; put that line in `same_as.env_compare` (the gate requires it). A feature flag the
+bundler compiles into the JS leaves no trace build_compare can read; one such flag once cost two rounds
+of clips. Its version screen is the first thing in the first clip. If the local build has OTA on, its
 version screen must show the embedded bundle, not a downloaded update. When QA's artifact is already at
 hand, `$S/build_compare.py <QA's artifact> <local artifact>` is a cheap extra check; record its verdict in
 `same_as.compare` (anything but SAME fails the gate).
@@ -215,7 +221,8 @@ owners, blockers, risks). No other prose.
            "same_as": {"env": "CI env vault, staging", "runtime": "6.2.8", "config": "release", "compare": "optional: SAME"},
            "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
            "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
- "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/worktree",
+ "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/repo/subdir (mapped into the worktree)",
+           "setup": "optional: runs once in the worktree before the tests", "clone": ["optional ignored paths to clone"],
            "repro": [{"ticket": "APP-153", "test": "file::name", "command": "bun run jest cart.test.ts -t 'keeps owner'",
                       "files": ["src/cart/cart.test.ts"], "expect": "Expected.*owner",
                       "fix_files": ["src/cart/useCart.ts"]}],
@@ -249,6 +256,12 @@ next steps in this order before what is missing; after a context compaction, fol
 
 ## Batch: several tickets in one build
 
+Batch only tickets that ship the same way. A native change in one ticket (a plugin, an extension,
+signing) rebuilds the build and refilms every ticket in it; JS-only tickets go in their own batch and
+reach Ready while the native one is still building. `verdict.py status` says so when a batch's
+`fix_files` mix the two. Keep native setup outside the run (Apple IDs, profiles, store config): do it
+before the build, not between clips.
+
 One `qa.json` with every ticket in `tickets` and `ticket` on each case. Build, smoke and the crash
 watcher run once. Keep one device per platform up for the whole batch. Split verifiers by area
 (cart, account, push), never one per ticket. `report.py html --ticket APP-153` and
@@ -262,6 +275,13 @@ and report are drafted, and the last message names the one thing the user does (
 and upload binary X), then the `shipped` command that finishes it. Keep a `decision-log`. Decide cheap things yourself and log them. A question only a person can
 answer goes in `questions` and the run continues with the rest. A step stuck for 30 minutes is
 logged and skipped, not retried all night. Devices: ask `device-slot` before booting or building.
+
+## One skill version per run
+
+A run finishes on the wreck-it version it started with; `proof.log` records it (`wreckit=`). Pull or edit
+the skill between runs, not during one: each mid-run change means reworking `qa.json` and proving again.
+A hole found mid-run goes into the decision log and is fixed after the run, unless it lets a wrong PASS
+through.
 
 ## Resuming
 
