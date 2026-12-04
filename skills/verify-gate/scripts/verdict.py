@@ -483,8 +483,10 @@ def covers(entry, purpose, ticket):
 
 # A base run that dies loading the test (a helper the branch added and `files` forgot, a syntax error) is not
 # the bug showing: without `expect`, these outputs make the base result "error", not "fail".
-LOAD_ERROR = re.compile(r"Cannot find module|Module not found|ModuleNotFoundError|ImportError|SyntaxError|"
-                        r"Test suite failed to run|No tests found|command not found|No such file or directory")
+# Only signs that the test never ran. A bare SyntaxError or ENOENT is often the bug itself (JSON.parse(""),
+# a missing file), so they are not here; jest wraps a real load failure in "Test suite failed to run" anyway.
+LOAD_ERROR = re.compile(r"Test suite failed to run|Cannot find module|Module not found|ModuleNotFoundError|"
+                        r"No tests found|command not found|can't open file|^ImportError", re.M)
 
 
 def swap_marker(cwd):
@@ -513,9 +515,33 @@ def recover_swap(cwd):
     if st.get("pid") and st["pid"] != os.getpid() and pid_alive(st["pid"]):
         sys.exit(f"prove: another prove (pid {st['pid']}) is swapping files in this worktree; wait for it")
     top = git("rev-parse", "--show-toplevel", cwd=cwd)
-    git("reset", "-q", "--hard", st.get("sha") or "HEAD", cwd=top)
+    sha, paths = st.get("sha"), st.get("paths")
+    manual = (f"Restore by hand: `git checkout {str(sha or '<sha>')[:12]} -- <the swapped files>` (a file the branch "
+              f"added comes back the same way), keep your own edits, then delete {m}")
+    if not sha or paths is None:
+        sys.exit(f"prove: {m} is from an interrupted prove but does not list the files it swapped. {manual}")
+    head = git("rev-parse", "HEAD", cwd=top)
+    if head != sha:
+        sys.exit(f"prove: an interrupted prove swapped files at {sha[:10]}, but HEAD is now {head[:10]} (a commit was "
+                 f"made on top of base files?). Nothing touched. {manual}")
+    raw = subprocess.check_output(["git", "status", "--porcelain", "-z", "--untracked-files=all"], cwd=top, text=True)
+    dirty = {e[3:] for e in raw.split("\0") if len(e) > 3}
+    other = sorted(dirty - set(paths))
+    if other:
+        sys.exit(f"prove: an interrupted prove left base files in this tree, and these other files changed since: "
+                 f"{other[:10]}. Nothing touched, so that work is not lost. Commit or stash it, then prove again. {manual}")
+    tracked = set(git("ls-tree", "-r", "--name-only", sha, "--", *paths, cwd=top).split("\n")) if paths else set()
+    for p in paths:
+        if p in tracked:
+            git("checkout", sha, "--", p, cwd=top)
+        else:  # the base had it, the branch deleted it: drop it again
+            git("rm", "-q", "--cached", "--ignore-unmatch", "--", p, cwd=top)
+            try:
+                os.remove(os.path.join(top, p))
+            except FileNotFoundError:
+                pass
     os.remove(m)
-    return f"restored the tree to {str(st.get('sha', 'HEAD'))[:10]} after an interrupted prove (started {st.get('at', '?')})"
+    return f"put back {len(paths)} file(s) at {sha[:10]} after an interrupted prove (started {st.get('at', '?')})"
 
 
 def repro_on_base(qa, pr, cwd, sha):
@@ -568,7 +594,8 @@ def repro_on_base(qa, pr, cwd, sha):
             continue
         hc, hout = run(x["command"])
         try:
-            json.dump({"sha": sha, "pid": os.getpid(), "at": time.strftime("%FT%T")}, open(marker, "w"))
+            json.dump({"sha": sha, "pid": os.getpid(), "at": time.strftime("%FT%T"), "paths": [p for st, p in swap]},
+                      open(marker, "w"))
             for st, path in swap:
                 if st.startswith("A"):
                     git("rm", "-q", "--cached", "--", path, cwd=top)
