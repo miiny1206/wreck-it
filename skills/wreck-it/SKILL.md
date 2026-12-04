@@ -79,9 +79,12 @@ Rules:
 - A bug gets a **repro test**: it fails on the base commit and passes on the fix. This is mutation
   testing for free: it proves the test can see the bug. In `proof.repro`, give the `command` that runs
   only that test, its test `files`, and `expect`, a regex the base failure must print (the assertion
-  message), so a base run that crashes for another reason does not count. `prove` runs it on head, then
-  with every file the branch changed except those test files put back to `build.base`, and writes both
-  results to `proof.log`. Nobody types `base: fail`; the gate reads the log.
+  message), so a base run that crashes for another reason does not count; without `expect`, a base run
+  that dies loading the test (missing module, syntax error, no tests found) is `error`, not `fail`. List
+  the test's helpers in `files` too. `prove` runs it on head, then with every file the branch changed
+  except those test files put back to `build.base` (in a batch, `fix_files` limits that to this ticket's
+  fix), and writes both results to `proof.log`. Nobody types `base: fail`; the gate reads the log. A
+  prove killed mid-swap is undone by the next prove; don't build in that worktree while it runs.
 - A property or model test records its run count and seed. A failure keeps its shrunk
   counterexample; that case becomes an Edge clip and a fixed example test.
 - Mutation: every survivor is killed by a new test or explained (equivalent, logging only).
@@ -214,7 +217,8 @@ owners, blockers, risks). No other prose.
            "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
  "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/worktree",
            "repro": [{"ticket": "APP-153", "test": "file::name", "command": "bun run jest cart.test.ts -t 'keeps owner'",
-                      "files": ["src/cart/cart.test.ts"], "expect": "Expected.*owner"}],
+                      "files": ["src/cart/cart.test.ts"], "expect": "Expected.*owner",
+                      "fix_files": ["src/cart/useCart.ts"]}],
            "techniques": [{"name": "model", "target": "...", "runs": 1000, "seed": 42, "result": "pass", "found": ""}],
            "mutation": {"tool": "stryker", "files": ["..."], "killed": 40, "total": 44, "score": 91,
                         "survivors_note": "4 equivalent", "survivors_unexplained": 0},

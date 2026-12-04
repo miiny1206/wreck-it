@@ -150,6 +150,11 @@ def config():
 # ---------------------------------------------------------------- checks
 def check_proof(qa, out):
     pr = qa.get("proof") or {}
+    try:
+        if pr.get("cwd") and os.path.exists(swap_marker(pr["cwd"])):
+            out.append(f"{pr['cwd']} still holds base files from an interrupted prove: run `verdict.py prove` (it restores HEAD first)")
+    except Exception:
+        pass
     sha = qa.get("build", {}).get("commit", "")
     log = rel(qa, pr.get("log", "proof.log"))
     if not pr.get("command"):
@@ -476,10 +481,49 @@ def covers(entry, purpose, ticket):
     return False
 
 
+# A base run that dies loading the test (a helper the branch added and `files` forgot, a syntax error) is not
+# the bug showing: without `expect`, these outputs make the base result "error", not "fail".
+LOAD_ERROR = re.compile(r"Cannot find module|Module not found|ModuleNotFoundError|ImportError|SyntaxError|"
+                        r"Test suite failed to run|No tests found|command not found|No such file or directory")
+
+
+def swap_marker(cwd):
+    """The file that says this worktree holds base files from a `prove` that has not finished."""
+    return os.path.join(git("rev-parse", "--absolute-git-dir", cwd=cwd), "wreckit-prove-swap.json")
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def recover_swap(cwd):
+    """A prove killed mid-swap (SIGKILL, a stopped agent, a reboot) leaves base files in the tree. Put HEAD
+    back before anything else reads it. Returns a message, or None when there was nothing to do."""
+    m = swap_marker(cwd)
+    if not os.path.exists(m):
+        return None
+    try:
+        st = json.load(open(m))
+    except Exception:
+        st = {}
+    if st.get("pid") and st["pid"] != os.getpid() and pid_alive(st["pid"]):
+        sys.exit(f"prove: another prove (pid {st['pid']}) is swapping files in this worktree; wait for it")
+    top = git("rev-parse", "--show-toplevel", cwd=cwd)
+    git("reset", "-q", "--hard", st.get("sha") or "HEAD", cwd=top)
+    os.remove(m)
+    return f"restored the tree to {str(st.get('sha', 'HEAD'))[:10]} after an interrupted prove (started {st.get('at', '?')})"
+
+
 def repro_on_base(qa, pr, cwd, sha):
     """Run every repro command at head, then with the fix taken out: each file the branch changed since
-    build.base, except the repro's own test files, goes back to its base version (a file the branch added is
-    removed). The tree is reset to HEAD afterwards; it was clean before, so nothing of the user's is lost."""
+    build.base (or only the repro's `fix_files`), except the repro's own test files, goes back to its base
+    version (a file the branch added is removed). The tree is reset to HEAD afterwards; it was clean before,
+    so nothing of the user's is lost. A marker in the git dir records the swap, so a prove killed before its
+    `finally` is undone by the next prove (and the gate reports it); never build in this worktree meanwhile."""
     base = (qa.get("build") or {}).get("base")
     reps = [x for x in pr.get("repro", []) if x.get("command") and x.get("files")]
     if not reps:
@@ -509,13 +553,23 @@ def repro_on_base(qa, pr, cwd, sha):
         r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, env=env)
         return r.returncode, (r.stdout + r.stderr)[-20000:]
 
+    norm = lambda fs: {os.path.normpath(os.path.join(rel_cwd, f)) for f in fs} | set(fs)
+    marker = swap_marker(cwd)
     for x in reps:
-        keep = {os.path.normpath(os.path.join(rel_cwd, f)) for f in x["files"]} | set(x["files"])
+        keep = norm(x["files"])
+        only = norm(x.get("fix_files") or [])
+        swap = [(st, p) for st, p in changes if p not in keep and (not only or p in only)]
+        missing = sorted(f for f in (x.get("fix_files") or []) if not ({os.path.normpath(os.path.join(rel_cwd, f)), f}
+                                                                       & {p for st, p in changes}))
+        if missing:
+            ok = False
+            lines.append(f"repro\terror\t-\t{x['command']}\n")
+            lines.append(f"---- repro {x.get('test', '')}: fix_files not changed since build.base: {missing}\n")
+            continue
         hc, hout = run(x["command"])
         try:
-            for st, path in changes:
-                if path in keep:
-                    continue
+            json.dump({"sha": sha, "pid": os.getpid(), "at": time.strftime("%FT%T")}, open(marker, "w"))
+            for st, path in swap:
                 if st.startswith("A"):
                     git("rm", "-q", "--cached", "--", path, cwd=top)
                     try:
@@ -524,16 +578,23 @@ def repro_on_base(qa, pr, cwd, sha):
                         pass
                 else:
                     git("checkout", base, "--", path, cwd=top)
-            touch(p for st, p in changes if p not in keep)
+            touch(p for st, p in swap)
             bc, bout = run(x["command"])
         finally:
             git("reset", "-q", "--hard", sha, cwd=top)
-            touch(p for st, p in changes if p not in keep)
+            touch(p for st, p in swap)
+            if os.path.exists(marker):
+                os.remove(marker)
         if git("status", "--porcelain", "--untracked-files=no", cwd=top) or any(
                 os.path.exists(os.path.join(top, p)) for st, p in changes if st.startswith("D")):
             sys.exit("prove: the tree did not come back to HEAD after the base run; check `git status` by hand")
         want = x.get("expect")
-        b = "fail" if bc != 0 and (not want or re.search(want, bout)) else ("pass" if bc == 0 else "error")
+        if bc == 0:
+            b = "pass"
+        elif want:
+            b = "fail" if re.search(want, bout) else "error"
+        else:
+            b = "error" if LOAD_ERROR.search(bout) else "fail"
         h = "pass" if hc == 0 else "fail"
         ok &= (b, h) == ("fail", "pass")
         lines.append(f"repro\t{b}\t{h}\t{x['command']}\n")
@@ -601,6 +662,12 @@ def main():
         qa = load_qa(a.qa)
         pr = qa.get("proof", {})
         cwd = pr.get("cwd") or os.getcwd()
+        import signal
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # run the `finally` that puts HEAD back
+            signal.signal(sig, lambda n, f: sys.exit(128 + n))
+        msg = recover_swap(cwd)
+        if msg:
+            print("prove: " + msg)
         sha = git("rev-parse", "HEAD", cwd=cwd)
         dirty = git("status", "--porcelain", cwd=cwd)  # untracked counts: a test that is not committed proves nothing
         log = rel(qa, pr.get("log", "proof.log"))
