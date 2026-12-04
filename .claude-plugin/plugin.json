@@ -1,7 +1,7 @@
 {
   "name": "wreck-it",
-  "version": "0.1.0",
-  "description": "Test changes on the real system and gate merges on a verdict from an agent that did not write the code: wreck-it (testing method), verify-gate (fresh verifier, code review, verdict script) and decision-log (reviewable trail for unattended runs).",
+  "version": "0.2.0",
+  "description": "Test changes on the real system and hand QA something they can act on: machine proof, self-explaining clips and a handoff, checked by a script. wreck-it (method, film.py, report.py), verify-gate (fresh verifier, verdict.py) and decision-log.",
   "author": {
     "name": "miiny1206",
     "url": "https://github.com/miiny1206"

@@ -1,9 +1,0 @@
-{
-  "aliases": {
-    "Category": "Type", "Proof": "Evidence", "Outcome": "Result",
-    "Blast radius": "Impact", "Edge case": "Edge", "Performance": "Perf",
-    "Risk level": "Level", "QA should retest": "Retest by QA"
-  },
-  "none_words": ["n/a", "nil"],
-  "base_phrases": "legacy bug|known issue"
-}

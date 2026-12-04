@@ -58,6 +58,14 @@ def main() -> None:
     )
 
     reports = []
+    verdict = Path.home() / ".claude/skills/verify-gate/scripts/verdict.py"
+    for qa in sorted((p for p in repo_dir.glob("*/qa.json") if p.stat().st_mtime >= cutoff),
+                     key=lambda p: p.stat().st_mtime, reverse=True):
+        r = subprocess.run(["python3", str(verdict), "status", str(qa)], capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            missing = r.stdout.strip().splitlines()[:MAX_OPEN_LINES]
+            reports.append("\n".join([f"Session: {qa}", "Still missing (verdict.py status):", *missing]))
+    plans = [p for p in plans if not (p.parent / "qa.json").exists()]
     for plan in plans:
         lines = plan.read_text(encoding="utf-8").splitlines()
         open_items = [l.rstrip() for l in lines if l.lstrip().startswith("- [ ]")]
@@ -77,10 +85,8 @@ def main() -> None:
 
     print(
         "[wreck-it] Unfinished test session(s) for this repo. Context was just "
-        "compacted: the checklist in plan.md is the source of truth, not the summary. "
-        "Before any further testing, follow the 'Resuming' section of the wreck-it "
-        "skill (re-read plan.md and the newest session file, compare commit with HEAD, "
-        "continue from Next:).\n"
+        "compacted: qa.json (or plan.md for older sessions) is the source of truth, not the summary. "
+        "Before any further testing, follow the 'Resuming' section of the wreck-it skill.\n"
     )
     print("\n\n".join(reports))
 
