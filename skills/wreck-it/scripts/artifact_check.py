@@ -34,7 +34,13 @@ def ota(a):
         if r.status == 204 or not body.strip():
             return {"kind": "ota", "id": None}, ["no update published for this runtime and channel (HTTP 204)"]
     if "multipart" in ctype:
-        m = re.search(r"\{.*\}", body.split('name="manifest"', 1)[-1], re.S)
+        # Only the manifest part: the parts after it (extensions, directive)
+        # are JSON too, so a greedy match across them is not one document.
+        b = re.search(r"boundary=\"?([^\";]+)", ctype)
+        part = body.split('name="manifest"', 1)[-1]
+        if b:
+            part = part.split("--" + b.group(1), 1)[0]
+        m = re.search(r"\{.*\}", part, re.S)
         body = m.group(0) if m else "{}"
     man = json.loads(body)
     extra = (man.get("extra") or {}).get("expoClient", {}).get("extra") or {}
