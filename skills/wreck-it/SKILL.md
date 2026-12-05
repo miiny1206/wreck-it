@@ -204,12 +204,12 @@ python3 $S/report.py publish qa.json --slug app-153 --attach APP-153 --mention "
 **Small or large.** `--report auto` (the default) decides:
 
 - **Small** (at most 5 cases, at most 1 hand test, one ticket, no reviews or release blockers): no page.
-  The clips are attached to the ticket (`--attach`), and each one is alone in its table cell, so it
+  The clips and stills are attached to the ticket (`--attach`), and each one is alone in its table cell, so it
   plays inline in the comment. The comment is the whole handoff.
 - **Large**: a report page (`report.html`, summary and
   figures, scope, cases with a video per platform, hand tests, regression, before release, risks,
   machine tests with bugs found, reviews, open questions), uploaded through the publisher, plus a
-  short comment that links it. Without `--attach`, the clips go to the publisher as well.
+  short comment that links it. Without `--attach`, clips and stills go to the publisher as well. A rerun uploads only files that changed.
 
 Mention the person who has to act: the QA who reported the ticket (its author, or the Reporter
 field), and the owner of each open question. `--mention <user id>:<Name>` puts them at the top.
