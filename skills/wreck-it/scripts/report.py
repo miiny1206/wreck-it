@@ -5,7 +5,7 @@
   report.py comment <qa.json> [--ticket APP-1] [--status "Ready for Test"] [--out comment.md]
   report.py links   <qa.json> --set <CASE>-<platform>=<url> ...   store uploaded clip links in qa.json
   report.py publish <qa.json> --slug <prefix> [--visibility domain]
-        uploads every clip, then the report, through $WRECKIT_PUBLISH (default ~/.config/wreck-it/publish.sh:
+        uploads every clip and still, then the report, through $WRECKIT_PUBLISH (default ~/.config/wreck-it/publish.sh:
         `publish.sh <file> <slug> <visibility>` prints the link), stores the links, writes comment.md
 
 A clip cell shows its link once `links` has it, else the file name. "not filmed: <why>" is printed as
@@ -13,6 +13,7 @@ A clip cell shows its link once `links` has it, else the file name. "not filmed:
 platform has a video and why the other one does not.
 """
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -49,6 +50,15 @@ def cell(qa, c, plat):
         return None, m.group(1)
     link = qa.get("links", {}).get(f"{c['id']}-{plat}")
     return (link or v), None
+
+
+def still_key(c, i):
+    return f"{c['id']}-still{i + 1}"
+
+
+def still_src(qa, c, i, st):
+    """A still's uploaded link once publish stored it, else its own `src`."""
+    return qa.get("links", {}).get(still_key(c, i)) or st.get("src", "")
 
 
 def tickets_of(qa, ticket):
@@ -158,6 +168,11 @@ def page(qa, ticket=None):
                 if why:
                     notes.append(f"{PLAT.get(p, p)} not filmed: {why}")
         shows = f"{E(c.get('shows', ''))}<br><x-text color=\"muted\">Expected: {E(c.get('expected', ''))}</x-text>"
+        for i, st in enumerate(c.get("stills", [])):
+            src = still_src(qa, c, i, st)
+            cap = E(st.get("caption", "close-up"))
+            notes_html = f'<x-link href="{E(src)}">Close-up: {cap}</x-link>' if src.startswith(("http", "/api/")) else f"Close-up: {cap} ({E(os.path.basename(src))})"
+            shows += f"<br>{notes_html}"
         if notes:
             shows += "".join(f'<br><x-text color="muted">{E(n)}</x-text>' for n in notes)
         rows.append([E(c["id"]), shows, chip(c.get("result", ""))] + cells)
@@ -338,10 +353,12 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
                 cells.append(f"no video ({why})" if why and len(why) <= 40 else "no video")
         text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "")
         L.append(f"| {c['id']} | {text} | {c.get('result', '')} | " + " | ".join(cells) + " |")
-        for st in c.get("stills", []):  # evidence too small in the video, as a row of its own: never a big image
+        for i, st in enumerate(c.get("stills", [])):  # evidence too small in the video, a row of its own: never a big image
             col = st.get("platform") or next((p for p in P if cell(qa, c, p)[0]), P[0])
+            src = still_src(qa, c, i, st)
+            img = f"![{c['id']} still]({src})" if src.startswith(("http", "/api/")) else f"{os.path.basename(src)} (not uploaded)"
             L.append(f"| {c['id']} | {st.get('caption', 'close-up')} |  | "
-                     + " | ".join(f"![{c['id']} still]({st['src']})" if p == col else "" for p in P) + " |")
+                     + " | ".join(img if p == col else "" for p in P) + " |")
     if machine:
         if qa.get("report_url"):
             L += ["", f"{len(machine)} more case{'s are' if len(machine) > 1 else ' is'} checked by automated tests "
@@ -394,24 +411,33 @@ def main():
             sys.exit(f"no publisher at {pub}: a script `<file> <slug> <visibility>` that prints the file's link")
         raw = json.load(open(a.qa))
         links = raw.setdefault("links", {})
+        shas = raw.setdefault("link_sha256", {})
         d = os.path.dirname(qa["_path"])
+        def upload(key, v):
+            if not v or NOT_FILMED.match(v) or v.startswith(("http", "/api/")):
+                return
+            f = v if os.path.isabs(v) else os.path.join(d, v)
+            if not os.path.isfile(f):
+                sys.exit(f"{key}: no file at {f}")
+            sha = hashlib.sha256(open(f, "rb").read()).hexdigest()
+            if links.get(key) and shas.get(key, sha) == sha:
+                return  # this file is up already (or uploaded before fingerprints were kept): a rerun must not
+                # attach it again; a refilmed one, whose fingerprint differs, goes up again
+            if a.attach:
+                att = os.path.expanduser(os.environ.get("WRECKIT_ATTACH", "~/.config/wreck-it/attach.sh"))
+                url = subprocess.check_output([att, a.attach, f], text=True).strip().splitlines()[-1]
+            else:
+                url = subprocess.check_output([pub, f, f"{a.slug}-{key}".lower(), a.visibility], text=True).strip().splitlines()[-1]
+            links[key] = url
+            shas[key] = sha
+            json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)  # saved per file: a failure midway keeps what is up
+            print(f"{key}: {url}")
+
         for c in raw.get("cases", []):
             for p in plats(qa):
-                v = c.get(p, "")
-                if not v or NOT_FILMED.match(v) or v.startswith(("http", "/api/")):
-                    continue
-                key = f"{c['id']}-{p}"
-                if links.get(key):  # uploaded by an earlier publish: a rerun must not attach it again
-                    continue
-                f = v if os.path.isabs(v) else os.path.join(d, v)
-                slug = f"{a.slug}-{key}".lower()
-                if a.attach:
-                    att = os.path.expanduser(os.environ.get("WRECKIT_ATTACH", "~/.config/wreck-it/attach.sh"))
-                    url = subprocess.check_output([att, a.attach, f], text=True).strip().splitlines()[-1]
-                else:
-                    url = subprocess.check_output([pub, f, slug, a.visibility], text=True).strip().splitlines()[-1]
-                links[key] = url
-                print(f"{key}: {url}")
+                upload(f"{c['id']}-{p}", c.get(p, ""))
+            for i, st in enumerate(c.get("stills", [])):
+                upload(still_key(c, i), st.get("src", ""))
         json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
         qa = load(a.qa)
         # The publisher keys a file by its name: a run's own name, or every run's
