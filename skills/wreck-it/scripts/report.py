@@ -401,6 +401,8 @@ def main():
                 if not v or NOT_FILMED.match(v) or v.startswith(("http", "/api/")):
                     continue
                 key = f"{c['id']}-{p}"
+                if links.get(key):  # uploaded by an earlier publish: a rerun must not attach it again
+                    continue
                 f = v if os.path.isabs(v) else os.path.join(d, v)
                 slug = f"{a.slug}-{key}".lower()
                 if a.attach:
@@ -412,7 +414,9 @@ def main():
                 print(f"{key}: {url}")
         json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
         qa = load(a.qa)
-        out = os.path.join(d, "report.html")
+        # The publisher keys a file by its name: a run's own name, or every run's
+        # "report.html" lands as a new version of whichever run uploaded first.
+        out = os.path.join(d, f"{a.slug}-report.html".lower())
         if a.report == "no" or (a.report == "auto" and not needs_report(qa)):
             open(os.path.join(d, "comment.md"), "w").write(comment(qa, None, a.status, a.mention))
             print(f"no report page (small change); comment: {os.path.join(d, 'comment.md')}")
