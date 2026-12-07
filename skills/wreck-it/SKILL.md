@@ -205,7 +205,8 @@ python3 $S/report.py publish qa.json --slug app-153 --attach APP-153 --mention "
 
 - **Small** (at most 5 cases, at most 1 hand test, one ticket, no reviews or release blockers): no page.
   The clips and stills are attached to the ticket (`--attach`), and each one is alone in its table cell, so it
-  plays inline in the comment. The comment is the whole handoff.
+  plays inline in the comment; with `"comment_clips": "link"` in `config.json` each clip is instead a link that
+  opens the video in a new tab. The comment is the whole handoff.
 - **Large**: a report page (`report.html`, summary and
   figures, scope, cases with a video per platform, hand tests, regression, before release, risks,
   machine tests with bugs found, reviews, open questions), uploaded through the publisher, plus a

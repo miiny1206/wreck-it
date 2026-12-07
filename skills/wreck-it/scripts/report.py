@@ -37,6 +37,24 @@ def _kit_url():
     return url.rstrip("/")
 
 
+def _config(key, default=None):
+    """A key of ~/.config/wreck-it/config.json, or default."""
+    try:
+        return json.load(open(os.path.expanduser("~/.config/wreck-it/config.json"))).get(key, default)
+    except Exception:
+        return default
+
+
+def clip_cell(label, url):
+    """A clip in the comment's case table. "comment_clips": "link" in config.json gives a link that opens
+    the video in a new tab: an HTML anchor (the tracker's markdown links get target=_top) with text before
+    it, so the link is not alone in its cell and the tracker does not turn it into a player. Default
+    ("inline"): an attachment link alone in its cell, which plays inline."""
+    if _config("comment_clips", "inline") == "link":
+        return f'▶ <a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{html.escape(label)}</a>'
+    return f"![{label}]({url})" if url.startswith("/api/") else f"[video]({url})"
+
+
 def load(p):
     qa = json.load(open(p))
     qa["_path"] = os.path.abspath(p)
@@ -343,10 +361,8 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
         cells = []
         for p in P:
             v, why = cell(qa, c, p)
-            if v and v.startswith("/api/"):  # an attachment of this ticket: image syntax alone in a cell plays inline
-                cells.append(f"![{c['id']}-{p}]({v})")
-            elif v and v.startswith("http"):
-                cells.append(f"[video]({v})")
+            if v and (v.startswith("/api/") or v.startswith("http")):  # an attachment of this ticket, or a page
+                cells.append(clip_cell(f"{c['id']} {PLAT.get(p, p)}", v))
             elif v:
                 cells.append(os.path.basename(v))
             else:  # a short reason saves QA asking why; a long one is on the report page
@@ -400,7 +416,7 @@ def main():
     s = sub.add_parser("publish"); s.add_argument("qa"); s.add_argument("--slug", required=True)
     s.add_argument("--visibility", default="domain"); s.add_argument("--status", default="Ready for Test")
     s.add_argument("--report", choices=["auto", "yes", "no"], default="auto")
-    s.add_argument("--attach", help="ticket ref: clips become attachments of the ticket and play inline in the comment")
+    s.add_argument("--attach", help="ticket ref: clips become attachments of the ticket, played inline in the comment or, with \"comment_clips\": \"link\" in config.json, linked to open in a new tab")
     s.add_argument("--mention", action="append", default=[], help="<user id>:<Name>")
     a = ap.parse_args()
     qa = load(a.qa)

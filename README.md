@@ -36,7 +36,8 @@ Symlink `skills/*` into `~/.claude/skills/`. Team details live outside the skill
 `~/.config/wreck-it/`:
 
 - `publish.sh <file> <slug> <visibility>`: uploads a clip or report and prints its link.
-- `attach.sh <ticket> <file>`: attaches a clip to the ticket and prints a link that plays inline.
+- `attach.sh <ticket> <file>`: attaches a clip to the ticket and prints its link (played inline, or linked to
+  open in a new tab with `"comment_clips": "link"` in `config.json`).
 - `stub-hosts`: a regex of third-party hosts answered locally while filming.
 - `smoke-<app>.md`: the app's smoke journey.
 - `config.json`: language, platforms and `kit_url` (the html-kit base URL the report page loads).
