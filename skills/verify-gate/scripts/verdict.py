@@ -480,8 +480,9 @@ def check_levels(qa, out):
         return
     names = list(lv.get("levels", {}))
     items = lv.get("items", {})
-    case_ids = {c.get("id") for c in qa.get("cases", [])} | \
-               {h.get("id") for h in ((qa.get("qa") or {}).get("hand_tests") or [])}  # a real-phone pass is a hand test
+    hand_ids = {h.get("id") for h in ((qa.get("qa") or {}).get("hand_tests") or [])}
+    case_ids = {c.get("id") for c in qa.get("cases", [])} | hand_ids
+    by_hand = set(lv.get("by_hand") or [])  # items only a person checks, e.g. a real phone: a QA hand test
     for t in qa.get("tickets", []):
         level = t.get("level")
         spec = level_spec(lv, level)
@@ -511,7 +512,10 @@ def check_levels(qa, out):
             elif re.match(r"(?i)^n/?a\s*[:(—-]\s*\S", v):
                 continue
             elif re.match(r"(?i)^pass\b", v):
-                if not set(re.split(r"[\s,;:()]+", v[4:])) & case_ids:
+                if k in by_hand and not set(re.split(r"[\s,;:()]+", v[4:])) & hand_ids:
+                    out.append(f"{t['id']}: checklist '{k}' is checked by hand: name the hand test QA runs "
+                               f"(qa.hand_tests, pass: <id>)")
+                elif not set(re.split(r"[\s,;:()]+", v[4:])) & case_ids:
                     out.append(f"{t['id']}: checklist '{k}' says pass but names no case or hand test of this run "
                                f"(pass: <case id>)")
             else:

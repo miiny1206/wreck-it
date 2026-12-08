@@ -800,6 +800,19 @@ class TeamRules(Gate):
         self.assertIn("checklist 'account' is 'n/a'", r.stdout)
         self.assertIn("checklist item 'wifi' is not one of", r.stdout)
 
+    def test_by_hand_item_names_a_hand_test(self):
+        """QA checks the real phone by hand; a grid from emulators does not answer it."""
+        d = os.path.join(self.home, ".config", "wreck-it")
+        self.levels_cfg()
+        json.dump({**LEVELS, "by_hand": ["keyboard"]}, open(os.path.join(d, "levels.json"), "w"))
+        t = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "medium",
+              "checklist": {"keyboard": "pass: C1", "account": "n/a: none"}}]
+        self.grid_qa(tickets=t)
+        self.assert_issue(self.record(), "checklist 'keyboard' is checked by hand")
+        self.requa(cases=self.cases(), tickets=[{**t[0], "checklist": {"keyboard": "pass: H1", "account": "n/a: none"}}],
+                   qa__hand_tests=[{"id": "H1", "device": "iPhone 15", "steps": "s", "expected": "e", "why": "real phone"}])
+        self.assertNotIn("checked by hand", self.record().stdout)
+
     def test_large_needs_every_item(self):
         self.levels_cfg()
         self.grid_qa(tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "large",
