@@ -11,7 +11,7 @@ services and third-party integrations.
 | Output | What it is | Made by |
 |---|---|---|
 | Proof | A repro test that fails on base and passes on the fix, plus the technique that fits the bug (model, property, fuzz, metamorphic, golden, contract) and mutation on the changed files | the writer writes it; a fresh verifier runs it with `verdict.py prove` |
-| Film | At most 10 cases per platform on the build QA installs. Each clip shows the app, the requests, the current step, counters and a result card | `film.py` + `wire_log.py` (mitmproxy) |
+| Evidence | At most 10 cases per platform on the build QA installs. A screenshot grid (states x devices, one page) for most cases; a clip for a bug in an interaction, showing the app, the requests, the current step, counters and a result card | `grid.py`; `film.py` + `wire_log.py` (mitmproxy) |
 | Handoff | Scope fixed / not fixed, build, platforms, side defects with tickets, questions with owners, setup, hand tests, dependencies | `qa.json`, checked by `verdict.py`, rendered by `report.py` |
 
 Small change: one ticket comment with the clips playing inline. Large change: a report page plus a short
@@ -40,7 +40,9 @@ Symlink `skills/*` into `~/.claude/skills/`. Team details live outside the skill
   open in a new tab with `"comment_clips": "link"` in `config.json`).
 - `stub-hosts`: a regex of third-party hosts answered locally while filming.
 - `smoke-<app>.md`: the app's smoke journey.
-- `config.json`: language, platforms and `kit_url` (the html-kit base URL the report page loads).
+- `config.json`: language, platforms and `kit_url` (the html-kit base URL the report page loads), plus the
+  optional team rules (grid evidence, video length, check levels, Ready for Test limit, OTA first,
+  fingerprint), listed in `skills/wreck-it/SKILL.md`.
 
 Needs Python 3.10+, `uv` (for `film.py`'s Pillow), `ffmpeg`, and `mitmproxy` for request capture.
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -502,6 +503,10 @@ class Ships(Gate):
     def test_test_fixture_is_not_native(self):
         self.assertEqual(self.ships({"src/__tests__/fixtures/ios/Podfile": "x"}), "none")
 
+    def test_fixture_path_with_a_space_is_still_a_fixture(self):
+        # db2d1ce1: "__fixtures__/.../Push Notifications/X.swift" split on the space read as a native file
+        self.assertEqual(self.ships({"src/__fixtures__/sdk/Push Notifications/X.swift": "x"}), "none")
+
     def test_ota_claim_on_binary_diff_is_an_issue(self):
         self.make_repo({"package.json": self.PKG, "src/a.js": "1", "calc.py": BUGGY},
                        {"app.json": "{}", "calc.py": FIXED, "test_bug.py": GOOD_TEST})
@@ -630,6 +635,493 @@ class Report(Gate):
         page = open(out).read()
         self.assertIn("Should the icon be white?", page)
         self.assertIn("property", page)
+
+
+LEVELS = {
+    "diff_needs": "large",
+    "large_paths": r"(^|/)native_bits/",
+    "levels": {
+        "small": {"rank": 0, "label": "Small", "platforms": 1, "video": False, "figma": True, "checklist": []},
+        "medium": {"rank": 1, "label": "Medium", "checklist": ["keyboard", "account"]},
+        "large": {"rank": 2, "label": "Large", "checklist": "all"},
+    },
+    "items": {"keyboard": "Keyboard", "account": "Guest / login / logout", "push": "Push fg/bg/killed"},
+}
+
+
+class TeamRules(Gate):
+    """config.json rules from the 08/12 dev + QA meeting: a screenshot grid is the default evidence, a video
+    only for an interaction and at most N seconds, check levels with a checklist, at most N tickets waiting for
+    QA, a JS fix reaches QA as an OTA before the evidence is shot on it, the runtime fingerprint decides OTA
+    or binary."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"evidence": "grid"}
+
+    def config(self, **kw):
+        self.cfg.update(kw)
+        d = os.path.join(self.home, ".config", "wreck-it")
+        os.makedirs(d, exist_ok=True)
+        json.dump(LEVELS, open(os.path.join(d, "levels.json"), "w"))
+        json.dump(self.cfg, open(os.path.join(d, "config.json"), "w"))
+
+    def grid(self, name, sha=None, result="Pass", platforms=("ios", "android"), build=None, first_shot=None):
+        """A record shaped like grid.py's: the same fields inside the page and beside it."""
+        d = os.path.join(self.tmp, "qa", "grids")
+        os.makedirs(d, exist_ok=True)
+        page = os.path.join(d, name + ".html")
+        rec = {"case": name, "build": build or f"OTA upd-1, commit {(sha or self.head)[:7]}", "result": result,
+               "rows": ["NL", "BE"], "devices": ["Pixel", "iPhone SE"], "platforms": list(platforms), "shots": 4,
+               "first_shot": first_shot or time.time() + 1, "failed": 0}
+        open(page, "w").write(f'<html>grid {name}<script type="application/json" id="grid-record">{json.dumps(rec)}</script></html>')
+        rec.update({"composed": time.time(), "page": name + ".html",
+                    "sha256": hashlib.sha256(open(page, "rb").read()).hexdigest()})
+        json.dump(rec, open(os.path.join(d, name + ".json"), "w"))
+        return "grids/" + name + ".json"
+
+    def cases(self, c1=None, s1=None, **c1_extra):
+        """Both cases as grids; qa() would otherwise bring back its default cases with clips."""
+        return [{"id": "C1", "kind": "Repro", "shows": "empty input", "expected": "no crash", "result": "pass",
+                 "grid": self.grid("C1") if c1 is None else c1, **c1_extra},
+                {"id": "S1", "kind": "Smoke", "shows": "main journey", "expected": "works", "result": "pass",
+                 "grid": self.grid("S1") if s1 is None else s1}]
+
+    def grid_qa(self, **over):
+        self.std_repo()
+        self.over = over
+        self.qa(cases=self.cases(), **over)
+        self.assertEqual(self.prove().returncode, 0, self.log())
+
+    def requa(self, **kw):
+        self.qa(**{**self.over, **kw})
+
+    def record(self, stage="ready"):
+        return self.run_v("record", self.qa_path, "--stage", stage, "--verifier", "agent-fresh")
+
+    def ok(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # ---- evidence
+    def test_grid_is_evidence_for_both_platforms(self):
+        self.config()
+        self.grid_qa()
+        self.ok(self.record("merge"))
+        self.ok(self.record("ready"))
+
+    def test_grid_page_edited_after_compose(self):
+        self.config()
+        self.grid_qa()
+        with open(os.path.join(self.tmp, "qa", "grids", "C1.html"), "a") as f:
+            f.write("x")
+        self.assert_issue(self.record("merge"), "grid page changed after grid.py made it")
+
+    def test_grid_of_another_commit(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(c1=self.grid("C1", sha="abcdef1234567")))
+        self.assert_issue(self.record("merge"), "does not name commit")
+
+    def test_grid_on_one_platform_needs_a_note(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(c1=self.grid("C1", platforms=("android",)), s1=self.grid("S1", platforms=("android",))))
+        self.assert_issue(self.record("ready"), "nothing shown on ios")
+
+    def test_grid_with_shots_from_before_the_commit(self):
+        """Shot on the old build, composed again after the commit: the page is new, the shots are not."""
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(c1=self.grid("C1", first_shot=1000.0)))
+        self.assert_issue(self.record("merge"), "screenshots taken before the commit")
+
+    def test_grid_record_edited_beside_the_page(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(c1=self.grid("C1", platforms=("android",))))
+        f = os.path.join(self.tmp, "qa", "grids", "C1.json")
+        rec = json.load(open(f))
+        rec["platforms"] = ["android", "ios"]
+        json.dump(rec, open(f, "w"))
+        self.assert_issue(self.record("merge"), "grid record field 'platforms' differs from the page")
+
+    def test_ota_ref_in_evidence_only_with_ota_first(self):
+        """Without ota_first an OTA ticket's evidence names the commit, as before the team rules."""
+        self.config()
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref="upd-9")
+        self.assertNotIn("does not name the OTA", self.record("merge").stdout)
+
+    def test_case_without_any_evidence(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(c1=""))
+        self.assert_issue(self.record("merge"), "C1: no evidence")
+
+    def test_video_needs_a_reason_in_grid_mode(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(ios=self.clip("c1-ios")))
+        self.assert_issue(self.record("merge"), "a video needs video_reason")
+        self.requa(cases=self.cases(ios=self.clip("c1-ios"), video_reason="the bug is in the swipe"))
+        self.ok(self.record("merge"))
+
+    def test_video_longer_than_the_cap(self):
+        self.config(video_max_seconds=30)
+        self.grid_qa()
+        p = self.clip("long")
+        meta = os.path.join(self.tmp, "qa", "clips", "long.json")
+        m = json.load(open(meta))
+        m["seconds"] = 45
+        json.dump(m, open(meta, "w"))
+        self.requa(cases=self.cases(ios=p, video_reason="swipe"))
+        self.assert_issue(self.record("merge"), "video is 45s, at most 30s")
+
+    # ---- levels and checklist
+    def levels_cfg(self):
+        self.config(levels="levels.json")
+
+    def test_level_is_required(self):
+        self.levels_cfg()
+        self.grid_qa()
+        self.assert_issue(self.record(), "level missing or unknown")
+
+    def test_medium_with_its_checklist_passes(self):
+        self.levels_cfg()
+        self.grid_qa(tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "medium",
+                               "checklist": {"keyboard": "pass: C1", "account": "n/a: no account data on this screen"}}])
+        self.ok(self.record())
+
+    def test_checklist_answers_are_checked(self):
+        self.levels_cfg()
+        self.grid_qa(tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "medium",
+                               "checklist": {"keyboard": "pass", "account": "n/a", "wifi": "pass: C1"}}])
+        r = self.record()
+        self.assert_issue(r, "says pass but names no case")
+        self.assertIn("checklist 'account' is 'n/a'", r.stdout)
+        self.assertIn("checklist item 'wifi' is not one of", r.stdout)
+
+    def test_large_needs_every_item(self):
+        self.levels_cfg()
+        self.grid_qa(tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "large",
+                               "checklist": {"keyboard": "pass: C1", "account": "pass: S1"}}])
+        self.assert_issue(self.record(), "checklist 'push' (Push fg/bg/killed) missing")
+
+    def test_small_takes_no_video_and_needs_the_design(self):
+        self.levels_cfg()
+        self.grid_qa(tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "small"}])
+        self.requa(cases=self.cases(ios=self.clip("c1-ios"), video_reason="swipe"))
+        r = self.record()
+        self.assert_issue(r, "level small takes no video")
+        self.assertIn("tickets[].figma", r.stdout)
+
+    def test_small_on_one_platform_with_figma_passes(self):
+        self.levels_cfg()
+        t = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "small", "figma": "https://figma.com/x?node-id=1"}]
+        self.grid_qa(tickets=t)
+        self.requa(cases=self.cases(c1=self.grid("C1", platforms=("ios",)), s1=self.grid("S1", platforms=("ios",))))
+        self.ok(self.record())
+
+    def test_level_with_an_unreadable_diff_is_not_a_pass(self):
+        self.levels_cfg()
+        t = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "small", "figma": "none: no design"}]
+        self.grid_qa(tickets=t)
+        self.requa(tickets=t, build__base="0000000000000000000000000000000000000000")
+        self.assert_issue(self.record(), "cannot read the diff")
+
+    def test_batch_case_names_its_ticket(self):
+        self.levels_cfg()
+        t = [{"id": "APP-1", "kind": "task", "fixed": ["x"], "level": "small", "figma": "none: n"},
+             {"id": "APP-2", "kind": "task", "fixed": ["y"], "level": "small", "figma": "none: n"}]
+        self.grid_qa(tickets=t)
+        self.assert_issue(self.record(), "C1: in a batch each case names its ticket")
+
+    def test_level_lower_than_the_diff_needs(self):
+        self.levels_cfg()
+        self.make_repo({"calc.py": BUGGY}, {"calc.py": FIXED, "test_bug.py": GOOD_TEST, "native_bits/x.js": "1"})
+        t = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "medium",
+              "checklist": {"keyboard": "pass: C1", "account": "pass: C1"}}]
+        self.qa(tickets=t, cases=[{"id": "C1", "kind": "Repro", "shows": "s", "expected": "e", "result": "pass", "grid": self.grid("C1")},
+                                  {"id": "S1", "kind": "Smoke", "shows": "s", "expected": "e", "result": "pass", "grid": self.grid("S1")}])
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record(), "that needs level large")
+
+    # ---- tickets waiting for QA
+    def counter(self, body, code=0):
+        f = os.path.join(self.tmp, "count.sh")
+        open(f, "w").write(f"#!/bin/sh\nprintf '{body}'\nexit {code}\n")
+        os.chmod(f, 0o755)
+        return f
+
+    def test_ready_limit(self):
+        self.config(ready_limit={"max": 3, "cmd": self.counter("APP-2\\nAPP-3\\nAPP-4\\n")})
+        self.grid_qa()
+        self.assert_issue(self.record(), "Ready for Test in APP would hold 4 tickets, at most 3")
+        self.config(ready_limit={"max": 3, "cmd": self.counter("MD-1\\nAPP-1\\n")})
+        self.ok(self.record())
+
+    def test_ready_limit_is_per_project(self):
+        self.config(ready_limit={"max": 3, "cmd": self.counter("MD-1\\nMD-2\\nMD-3\\nKS-1\\n")})
+        self.grid_qa()
+        self.ok(self.record())
+        self.requa(tickets=[{"id": "MD-9", "kind": "bug", "fixed": ["x"]}])
+        self.assert_issue(self.record(), "Ready for Test in MD would hold 4 tickets")
+
+    def test_ready_limit_unknown_is_not_a_pass(self):
+        self.config(ready_limit={"max": 3, "cmd": self.counter("", code=3)})
+        self.grid_qa()
+        self.assert_issue(self.record(), "cannot tell how many tickets wait for QA")
+
+    # ---- OTA first
+    def manifest_server(self, update_id):
+        import http.server
+        import threading
+        body = json.dumps({"id": update_id, "runtimeVersion": "1.0", "extra": {"expoClient": {"extra": {"k": "v"}}}}).encode()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}/manifest"
+
+    def test_ota_first_shipped_before_ready_then_resolve(self):
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref="upd-1")
+        self.assert_issue(self.record(), "ota_first: no `verdict.py shipped")
+        url = self.manifest_server("upd-1")
+        r = self.run_v("shipped", self.qa_path, "--", "ota", "--url", url, "--runtime", "1.0", "--platform", "ios")
+        self.ok(r)
+        self.ok(self.record("merge"))
+        self.ok(self.record("ready"))
+        self.assertEqual(self.run_v("check", self.head, "--for", "resolve").returncode, 0,
+                         "the OTA was out before the ready PASS: the ticket can move at once")
+
+    def test_ota_first_other_update_on_the_channel(self):
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref="upd-1")
+        url = self.manifest_server("upd-2")
+        r = self.run_v("shipped", self.qa_path, "--", "ota", "--url", url, "--runtime", "1.0", "--platform", "ios")
+        self.assert_issue(r, "the evidence was shot on another update")
+
+    def test_ota_first_evidence_names_the_update(self):
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref="upd-9")
+        self.assert_issue(self.record("merge"), "does not name the OTA upd-9")
+
+    def test_ota_first_evidence_may_name_the_update_by_its_prefix(self):
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref="1a2b3c4d-0000-4000-8000-000000000000")
+        self.requa(cases=self.cases(c1=self.grid("C1", build=f"OTA 1a2b3c, commit {self.head[:7]}"),
+                                    s1=self.grid("S1", build=f"OTA 1a2b3c, commit {self.head[:7]}")))
+        self.assertNotIn("does not name the OTA", self.record("merge").stdout)
+
+    def test_grid_of_another_case(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(c1=self.grid("S1")))
+        self.assert_issue(self.record("merge"), "is the grid of S1")
+
+    def test_ota_first_needs_channel_ota(self):
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota")
+        self.assert_issue(self.record(), "ota_first: a JS fix reaches QA as an OTA")
+
+    # ---- fingerprint
+    def fp_repo(self, head_fp, install="touch installed.txt"):
+        pkg = '{"dependencies": {"react-native": "1", "expo": "1", "expo-updates": "1"}}'
+        self.make_repo({"package.json": pkg, "fp.txt": "aaa\n", "calc.py": BUGGY},
+                       {"package.json": pkg.replace('"1"}', '"2"}'), "fp.txt": head_fp, "calc.py": FIXED, "test_bug.py": GOOD_TEST})
+        fp = {"cmd": "cat fp.txt", "platforms": ["ios"]}
+        self.config(fingerprint={**fp, "install": install} if install else fp)
+        self.qa(build__ships="ota")
+
+    def test_fingerprint_unchanged_lets_a_dependency_bump_go_as_ota(self):
+        self.fp_repo("aaa\n")
+        r = self.run_v("ships", self.qa_path, "--write")
+        self.ok(r)
+        self.assertTrue(r.stdout.startswith("ota"), r.stdout)
+        fp = json.load(open(self.qa_path))["build"]["fingerprint"]
+        self.assertEqual(fp["ios"], {"base": "aaa", "head": "aaa"})
+        self.assertTrue(fp["deps_installed"])
+        self.assertEqual(fp["commits"], f"{self.base}..{self.head}")
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        r = self.record()
+        self.assertNotIn("diff needs a binary", r.stdout)
+        self.assertNotIn("fingerprint", r.stdout)
+
+    def test_unchanged_fingerprint_without_install_does_not_clear_a_dependency(self):
+        """Both worktrees get the current checkout's node_modules, so a native SDK bump hashes the same."""
+        self.fp_repo("aaa\n", install=None)
+        r = self.run_v("ships", self.qa_path, "--write")
+        self.assertTrue(r.stdout.startswith("binary"), r.stdout)
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record(), "set fingerprint.install")
+
+    def test_fingerprint_of_another_commit(self):
+        self.fp_repo("aaa\n")
+        self.ok(self.run_v("ships", self.qa_path, "--write"))
+        raw = json.load(open(self.qa_path))
+        raw["build"]["fingerprint"]["commits"] = f"{self.base}..{self.base}"
+        json.dump(raw, open(self.qa_path, "w"))
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record(), "build.fingerprint was taken on another base or commit")
+
+    def test_unchanged_fingerprint_does_not_clear_a_native_file(self):
+        """db2d1ce1 patched ExponeaSDK at pod install through a config plugin; better-update's fingerprint did
+        not change. A native file in the diff stays a binary."""
+        pkg = '{"dependencies": {"react-native": "1", "expo": "1", "expo-updates": "1"}}'
+        self.make_repo({"package.json": pkg, "fp.txt": "aaa\n", "calc.py": BUGGY},
+                       {"plugins/withX.js": "x", "fp.txt": "aaa\n", "calc.py": FIXED, "test_bug.py": GOOD_TEST})
+        self.config(fingerprint={"cmd": "cat fp.txt", "platforms": ["ios"]})
+        self.qa(build__ships="ota")
+        r = self.run_v("ships", self.qa_path, "--write")
+        self.assertTrue(r.stdout.startswith("binary"), r.stdout)
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record(), "an unchanged fingerprint does not cover plugin or patch files")
+
+    def test_fingerprint_changed_means_binary(self):
+        self.fp_repo("bbb\n")
+        r = self.run_v("ships", self.qa_path, "--write")
+        self.assertTrue(r.stdout.startswith("binary"), r.stdout)
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record(), "runtime fingerprint changed on ios")
+
+    def test_ota_without_fingerprint_when_configured(self):
+        self.fp_repo("aaa\n")
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record(), "build.fingerprint missing")
+
+
+GRID = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "grid.py")
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                    "1f15c4890000000d49444154789c6360f8cf000000030101006b8a2d6a0000000049454e44ae426082")
+
+
+class GridScript(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="grid-")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.shot = os.path.join(self.d, "s.png")
+        open(self.shot, "wb").write(PNG)
+        self.g = os.path.join(self.d, "grids")
+
+    def g_run(self, *a):
+        return subprocess.run([sys.executable, GRID, *a], capture_output=True, text=True)
+
+    def add(self, row, device, plat, *extra):
+        r = self.g_run("add", self.g, "C1", "--row", row, "--device", device, "--platform", plat, "--shot", self.shot, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def compose(self, result="Pass"):
+        return self.g_run("compose", self.g, "C1", "--shows", "cart", "--expected", "totals", "--result", result,
+                          "--build", "OTA u1, commit abc1234", "--row-result", "NL=Pass")
+
+    def test_compose_writes_a_page_and_its_record(self):
+        for row in ("NL", "BE"):
+            self.add(row, "Figma", "design")
+            self.add(row, "Pixel 360dp", "android")
+            self.add(row, "iPhone SE", "ios", "--note", "price on one line")
+        r = self.compose()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.load(open(os.path.join(self.g, "C1.json")))
+        page = open(os.path.join(self.g, "C1.html")).read()
+        self.assertEqual(rec["shots"], 4, "design screenshots are not app shots")
+        self.assertEqual(rec["platforms"], ["android", "ios"])
+        self.assertEqual(rec["rows"], ["NL", "BE"])
+        self.assertEqual(rec["sha256"], hashlib.sha256(open(os.path.join(self.g, "C1.html"), "rb").read()).hexdigest())
+        self.assertEqual(page.count("data:image/"), 6, "the screenshots are inside the page")
+        self.assertLess(page.index(">Figma<"), page.index(">Pixel 360dp<"), "the design sits first, beside the screens")
+        self.assertIn("price on one line", page)
+
+    def test_failing_shot_cannot_compose_as_pass(self):
+        self.add("NL", "Pixel", "android", "--fail", "--note", "label cut off")
+        r = self.compose()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("label cut off", r.stderr)
+        self.assertEqual(self.compose(result="Fail").returncode, 1)
+
+    def test_record_is_inside_the_page_and_reset_starts_over(self):
+        self.add("NL", "Pixel", "android")
+        self.assertEqual(self.compose().returncode, 0)
+        page = open(os.path.join(self.g, "C1.html")).read()
+        rec = json.load(open(os.path.join(self.g, "C1.json")))
+        inner = json.loads(re.search(r'id="grid-record">(.*?)</script>', page, re.S).group(1))
+        self.assertEqual(inner["first_shot"], rec["first_shot"])
+        self.assertEqual(inner["platforms"], ["android"])
+        self.assertEqual(self.g_run("reset", self.g, "C1").returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.g, "C1.json")))
+        self.assertNotEqual(self.compose().returncode, 0, "no shots after reset")
+
+    def test_an_old_screenshot_added_today_keeps_its_age(self):
+        os.utime(self.shot, (1577836800, 1577836800))  # 2020-01-01
+        self.add("NL", "Pixel", "android")
+        self.assertEqual(self.compose().returncode, 0)
+        self.assertEqual(json.load(open(os.path.join(self.g, "C1.json")))["first_shot"], 1577836800)
+
+    def test_shot_changed_after_add(self):
+        self.add("NL", "Pixel", "android")
+        with open(os.path.join(self.g, "C1", "01.png"), "ab") as f:
+            f.write(b"x")
+        r = self.compose()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("changed or went missing", r.stderr)
+
+
+class ReportGrid(Gate):
+    def test_comment_links_the_grid_level_checklist_and_pre_existing(self):
+        self.env["WRECKIT_KIT_URL"] = "https://kit.example"
+        d = os.path.join(self.home, ".config", "wreck-it")
+        os.makedirs(d, exist_ok=True)
+        json.dump(LEVELS, open(os.path.join(d, "levels.json"), "w"))
+        json.dump({"levels": "levels.json"}, open(os.path.join(d, "config.json"), "w"))
+        self.std_repo()
+        g = TeamRules.grid(self, "C1")
+        self.qa(tickets=[{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "medium", "figma": "https://figma.com/n",
+                          "checklist": {"keyboard": "pass: C1", "account": "n/a: no account data"}}],
+                cases=[{"id": "C1", "kind": "Repro", "shows": "s", "qa_text": "Open the cart", "expected": "e",
+                        "result": "Pass", "grid": g}],
+                side_defects=[{"what": "Logo blurry", "ticket": "APP-9", "pre_existing": True}],
+                links={"C1-grid": "https://h.example/c1"})
+        r = subprocess.run([sys.executable, REPORT, "comment", self.qa_path], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = open(r.stdout.strip()).read()
+        self.assertIn("**Check level:** Medium", out)
+        self.assertIn("**What QA does:** look at the screenshots. Nothing to test by hand.", out)
+        self.assertIn('| C1 | Open the cart | Pass | ▶ <a href="https://h.example/c1" target="_blank" rel="noopener">'
+                      'screenshots: 2 states × 2 devices</a> | — |', out)
+        self.assertIn("- Keyboard: ✅ (C1)", out)
+        self.assertIn("- Guest / login / logout: N/A (no account data)", out)
+        self.assertIn('- Design: <a href="https://figma.com/n" target="_blank" rel="noopener">Figma</a>', out)
+        self.assertIn("APP-9 (pre-existing, not caused by this change): Logo blurry", out)
+        page = os.path.join(self.tmp, "r.html")
+        r = subprocess.run([sys.executable, REPORT, "html", self.qa_path, "--out", page], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("screenshots: 2 states × 2 devices", open(page).read())
+
+    def test_platform_the_grid_does_not_cover_says_so(self):
+        self.env["WRECKIT_KIT_URL"] = "https://kit.example"
+        self.std_repo()
+        g = TeamRules.grid(self, "C1", platforms=("android",))
+        self.qa(cases=[{"id": "C1", "kind": "Repro", "shows": "s", "qa_text": "Open the cart", "expected": "e",
+                        "result": "Pass", "grid": g, "ios": "not filmed: iOS has no such screen"}],
+                links={"C1-grid": "https://h.example/c1"})
+        r = subprocess.run([sys.executable, REPORT, "comment", self.qa_path], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("**Not shown on:** iOS (iOS has no such screen)", open(r.stdout.strip()).read())
+        page = os.path.join(self.tmp, "r.html")
+        r = subprocess.run([sys.executable, REPORT, "html", self.qa_path, "--out", page], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        html_ = open(page).read()
+        self.assertEqual(html_.count("in the screenshots"), 1, "Android only")
+        self.assertIn("iOS not filmed: iOS has no such screen", html_)
 
 
 SCRIPTS = os.path.join(HERE, "..", "skills", "wreck-it", "scripts")

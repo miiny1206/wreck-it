@@ -8,7 +8,9 @@ reviewer, and records a verdict per commit that merge and ticket hooks can ask a
   verdict.py record <qa.json> --stage merge|ready --verifier <agent id>   check, then record PASS or ISSUES
   verdict.py check  <sha> [--for merge|resolve] [--ticket APP-1]            exit 0 if a PASS covers it
   verdict.py waive  <sha> --quote "<the user's own words>" [--ticket APP-1] the user, and only the user, skips it
-  verdict.py ships   <qa.json>                       what QA gets from this diff: ota, binary or deploy
+  verdict.py ships   <qa.json> [--write]             what QA gets from this diff: ota, binary or deploy; with a
+                                                     `fingerprint` in config.json it compares the runtime fingerprint
+                                                     of base and head (--write stores it in build.fingerprint)
   verdict.py shipped <qa.json> -- ota --url .. --runtime .. --platform ios [--channel ..]   after the publish:
   verdict.py shipped <qa.json> -- binary <ipa|apk> [--version ..] [--build ..]            artifact_check.py reads
   verdict.py shipped <qa.json> --ref "TestFlight 6.2.8 (27)" --quote "<the user's words>"  the artifact, or the
@@ -18,6 +20,10 @@ Stage merge: proof at the SHA, repro red on base for bugs, every case filmed on 
 or marked "not filmed: <why>". Stage ready: the same cases on a local release build of the SHA, plus the
 handoff (the 7 questions QA used to ask back); it never waits for an upload. Moving the ticket (check --for
 resolve) needs that ready PASS plus `shipped`: the OTA or binary QA installs is out and is the same build.
+Team rules from ~/.config/wreck-it/config.json, all optional: `evidence: grid` (a screenshot grid per case;
+a video only with `video_reason`), `video_max_seconds`, `levels` (check levels and their checklist),
+`ready_limit` (tickets waiting for QA), `ota_first` (a JS fix is published as an OTA before the evidence is
+shot on it), `fingerprint` (the command that decides OTA or binary).
 Verdicts: ~/.claude/verdicts/<sha>.json.
 """
 import argparse
@@ -54,6 +60,7 @@ def full_sha(sha, cwd=None):
 def load_qa(path):
     qa = json.load(open(path))
     qa["_dir"] = os.path.dirname(os.path.abspath(path))
+    qa["_path"] = os.path.abspath(path)
     return qa
 
 
@@ -101,7 +108,7 @@ WEB = re.compile(r"(^|/)(next|vite|nuxt|astro)\.config|(^|/)(pages|public)/")
 def suggest_channel(base, head, cwd=None):
     """What QA gets for this diff. Native files or a dependency change mean a binary; JS only means OTA when
     the app has an OTA library. The writer confirms it in build.ships."""
-    names = git("diff", "--name-only", base, head, cwd=cwd).split()
+    names = git("diff", "--name-only", base, head, cwd=cwd).splitlines()
     if not names:
         return "none", ["no files changed"]
     pkgs = [os.path.join(git("rev-parse", "--show-toplevel", cwd=cwd), f) for f in git("ls-files", "*package.json", cwd=cwd).split()]
@@ -131,8 +138,12 @@ def publish_step(b):
     if ships == "binary":
         return ("tell the user: a NEW BINARY is needed (version, build number, which brands); they build and upload; "
                 "then `verdict.py shipped qa.json -- binary <ipa|apk>` or `--ref ... --quote \"<their words>\"`")
+    if ships == "ota" and is_ota_first(b):
+        return ("the OTA is out already (recorded by `shipped` before the evidence): report.py publish, post the "
+                "comment and move the ticket now")
     if ships == "ota":
-        return ("publish the OTA only if the user already said so for this run, else ask; then "
+        return (("publish the OTA (config ota_publish: auto)" if config().get("ota_publish") == "auto" else
+                 "publish the OTA only if the user already said so for this run, else ask") + "; then "
                 "`verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> --channel <ch>`")
     if ships == "deploy":
         return "deploy to QA's env (ask first), then `verdict.py shipped qa.json --ref <deploy id> --quote \"<user's words>\"`"
@@ -141,11 +152,47 @@ def publish_step(b):
     return "set build.ships (`verdict.py ships qa.json`)"
 
 
+CONFIG_DIR = "~/.config/wreck-it"
+
+
 def config():
     try:
-        return json.load(open(os.path.expanduser("~/.config/wreck-it/config.json")))
+        return json.load(open(os.path.expanduser(CONFIG_DIR + "/config.json")))
     except Exception:
         return {}
+
+
+def levels():
+    """The team's check levels: `levels` in config.json, inline or a file name next to it. Without one there
+    are no levels and no checklist, as before."""
+    lv = config().get("levels")
+    if isinstance(lv, str):
+        p = os.path.expanduser(lv if os.path.isabs(os.path.expanduser(lv)) else os.path.join(CONFIG_DIR, lv))
+        try:
+            lv = json.load(open(p))
+        except Exception as e:
+            sys.exit(f"config.json levels: cannot read {p}: {e}")
+    return lv or None
+
+
+def evidence_mode():
+    return str(config().get("evidence", "clip")).lower()
+
+
+def is_ota_first(b):
+    return bool(config().get("ota_first")) and b.get("ships") == "ota"
+
+
+def pending_path(sha):
+    return os.path.join(DIR, sha + ".pending.json")
+
+
+def pending_publish(sha, qa_path):
+    """What `shipped` recorded before the ready PASS (ota_first: the OTA is out before the evidence is shot)."""
+    try:
+        return json.load(open(pending_path(sha))).get(os.path.realpath(qa_path))
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- checks
@@ -227,15 +274,98 @@ def cell_ok(qa, case, plat, out, need_newer):
         return True
     if meta.get("sha256") and meta["sha256"] != sha256(p):
         out.append(f"{case['id']} {plat}: clip changed after film.py made it (sha256 differs)")
-    sha = (qa.get("build") or {}).get("commit", "")
-    if sha and not any(w in sha for w in re.findall(r"\b[0-9a-f]{7,40}\b", meta.get("build", ""))):
-        out.append(f"{case['id']} {plat}: the clip's --build '{meta.get('build')}' does not name commit {sha[:7]}")
+    bad = build_named(qa, meta.get("build", ""))
+    if bad:
+        out.append(f"{case['id']} {plat}: the clip's --build '{meta.get('build')}' {bad}")
     if str(case.get("result", "")).lower() in PASSES and not str(meta.get("result", "")).lower().startswith("pass"):
         out.append(f"{case['id']} {plat}: qa.json says {case.get('result')}, the clip says {meta.get('result')}")
     dur = probe_seconds(p)
     if dur is not None and dur < 1:
         out.append(f"{case['id']} {plat}: clip is {dur:.1f}s long")
+    cap = config().get("video_max_seconds")
+    # the larger of what film.py wrote and what ffprobe reads: the record is a file anyone can edit
+    known = [x for x in (meta.get("seconds"), None if dur is None else dur - END_CARD_S) if x is not None]
+    raw = max(known) if known else None
+    if cap and raw is None:
+        out.append(f"{case['id']} {plat}: cannot tell the video's length (no ffprobe, no seconds in its film.py "
+                   f"record): at most {cap}s")
+    elif cap and raw > float(cap) + 0.5:
+        out.append(f"{case['id']} {plat}: video is {raw:.0f}s, at most {cap}s: one point per video; "
+                   f"show the rest in the screenshot grid")
     return True
+
+
+END_CARD_S = 4.0  # film.py adds a result card of this length after the recording
+
+
+def build_named(qa, text):
+    """Evidence names the build it was shot on: the commit always, and the OTA update id when QA gets an OTA
+    that is already out. Returns what is wrong, or None."""
+    b = qa.get("build") or {}
+    sha = b.get("commit", "")
+    if sha and not any(w in sha for w in re.findall(r"\b[0-9a-f]{7,40}\b", text or "")):
+        return f"does not name commit {sha[:7]}"
+    if is_ota_first(b) and b.get("channel") == "ota" and b.get("ref") and not names_ref(b["ref"], text):
+        return f"does not name the OTA {b['ref']} (build.ref, or its first 6+ characters) it was shot on"
+    return None
+
+
+def names_ref(ref, text):
+    """The text names the update: its whole id, or a prefix of 6 or more characters (`OTA 1a2b3c`)."""
+    return ref in (text or "") or any(len(w) >= 6 and ref.startswith(w) for w in re.findall(r"[\w-]+", text or ""))
+
+
+def grid_ok(qa, case, out, need_newer):
+    """A screenshot grid made by `grid.py compose`: its record holds the page's sha256, the build, the result
+    and the platforms its shots cover. Returns those platforms."""
+    v = case.get("grid", "")
+    p = rel(qa, v)
+    if not os.path.exists(p):
+        out.append(f"{case['id']}: grid record {v} does not exist; make it with `grid.py compose`")
+        return set()
+    try:
+        meta = json.load(open(p))
+    except Exception:
+        meta = {}
+    if not meta.get("composed") or not meta.get("page"):
+        out.append(f"{case['id']}: {v} is not a grid.py record (point `grid` at the .json grid.py wrote)")
+        return set()
+    page = os.path.join(os.path.dirname(p), meta["page"])
+    if not os.path.exists(page) or os.path.getsize(page) == 0:
+        out.append(f"{case['id']}: grid page {meta['page']} is missing or empty")
+        return set()
+    if meta.get("sha256") != sha256(page):
+        out.append(f"{case['id']}: grid page changed after grid.py made it (sha256 differs)")
+    m = re.search(r'<script type="application/json" id="grid-record">(.*?)</script>', open(page, errors="ignore").read(), re.S)
+    try:
+        inner = json.loads(m.group(1).replace("<\\/", "</")) if m else None
+    except ValueError:
+        inner = None
+    if inner is None:
+        out.append(f"{case['id']}: grid page has no record inside it: compose it with this grid.py")
+        inner = {}
+    for k in GRID_FIELDS:
+        if inner and inner.get(k) != meta.get(k):
+            out.append(f"{case['id']}: grid record field '{k}' differs from the page grid.py made "
+                       f"({meta.get(k)!r} vs {inner.get(k)!r})")
+    if need_newer and os.path.getmtime(page) < need_newer:
+        out.append(f"{case['id']}: grid is older than the commit it claims to show")
+    if meta.get("case") and meta["case"] != case.get("id"):
+        out.append(f"{case['id']}: {v} is the grid of {meta['case']}: each case has its own grid")
+    if need_newer and meta.get("shots") and (not meta.get("first_shot") or meta["first_shot"] < need_newer):
+        out.append(f"{case['id']}: grid holds screenshots taken before the commit it claims to show: "
+                   f"`grid.py reset`, then shoot again on the build")
+    bad = build_named(qa, meta.get("build", ""))
+    if bad:
+        out.append(f"{case['id']}: the grid's --build '{meta.get('build')}' {bad}")
+    if not meta.get("shots"):
+        out.append(f"{case['id']}: grid has no screenshots")
+    if str(case.get("result", "")).lower() in PASSES and not str(meta.get("result", "")).lower().startswith("pass"):
+        out.append(f"{case['id']}: qa.json says {case.get('result')}, the grid says {meta.get('result')}")
+    return set(meta.get("platforms") or [])
+
+
+GRID_FIELDS = ("case", "build", "result", "platforms", "shots", "first_shot", "failed")
 
 
 def sha256(p):
@@ -256,23 +386,45 @@ def probe_seconds(p):
         return None  # no ffprobe, or not a video ffprobe can read: size and the film.py record still checked
 
 
+def level_spec(lv, level):
+    return (lv or {}).get("levels", {}).get(level) if level else None
+
+
 def check_cases(qa, out, stage):
     cases = qa.get("cases", [])
     ct = commit_time(qa)
     plats = qa.get("platforms", ["ios", "android"])
+    grid_mode = evidence_mode() == "grid"
+    lv = levels()
     if not cases:
         out.append("no cases")
     tickets = {t["id"]: t for t in qa.get("tickets", [])}
+    one = next(iter(tickets)) if len(tickets) == 1 else None
     filmed = {tid: set() for tid in tickets}
     for c in cases:
         for k in ("id", "kind", "shows", "expected", "result"):
             if not c.get(k):
                 out.append(f"case {c.get('id', '?')}: '{k}' missing")
-        tid = c.get("ticket") or (next(iter(tickets)) if len(tickets) == 1 else None)
+        tid = c.get("ticket") or one
+        if lv and len(tickets) > 1 and c.get("kind") not in ("Machine", "Smoke") and tid not in tickets:
+            out.append(f"{c.get('id')}: in a batch each case names its ticket (case.ticket), so its level applies")
         if c.get("kind") != "Machine":
-            got = [p for p in plats if cell_ok(qa, c, p, out, ct)]
+            got = grid_ok(qa, c, out, ct) if c.get("grid") else set()
+            videos = [p for p in plats if c.get(p) and not str(c[p]).lower().startswith("not filmed")]
+            spec = level_spec(lv, (tickets.get(tid) or {}).get("level"))
+            if videos and spec is not None and spec.get("video") is False:
+                out.append(f"{c.get('id')}: level {tickets[tid]['level']} takes no video; show it in the screenshot grid")
+            elif videos and grid_mode and not c.get("video_reason"):
+                out.append(f"{c.get('id')}: a video needs video_reason (the bug is in an interaction: scroll, swipe, "
+                           f"animation, keyboard, a multi-step flow); everything else goes in the screenshot grid")
+            for p in plats:
+                if not c.get(p) and (c.get("grid") or grid_mode):
+                    continue  # the grid holds this platform's screens, or there is no video on it, as asked
+                if cell_ok(qa, c, p, out, ct):
+                    got.add(p)
             if not got:
-                out.append(f"{c.get('id')}: not filmed on any platform")
+                out.append(f"{c.get('id')}: " + ("no evidence: a screenshot grid (`grid.py`), or a video with video_reason"
+                                                  if grid_mode else "not filmed on any platform"))
             if tid in filmed:
                 filmed[tid].update(got)
         if str(c.get("result", "")).lower() not in PASSES:
@@ -280,13 +432,127 @@ def check_cases(qa, out, stage):
     for tid, t in tickets.items():
         kinds = {c.get("kind") for c in cases if (c.get("ticket") or tid) == tid}
         if t.get("kind") == "bug" and "Repro" not in kinds:
-            out.append(f"{tid}: bug without a Repro case (the reported steps, filmed on the fixed build)")
+            out.append(f"{tid}: bug without a Repro case (the reported steps, shown on the fixed build)")
         if stage == "ready":
-            miss = [p for p in plats if p not in filmed.get(tid, set())]
-            if miss and not t.get("platform_note"):
-                out.append(f"{tid}: nothing filmed on {', '.join(miss)} and no platform_note saying why")
+            spec = level_spec(lv, t.get("level")) or {}
+            need = spec.get("platforms", "all")
+            have = filmed.get(tid, set())
+            if isinstance(need, int):
+                if len(have & set(plats)) < need and not t.get("platform_note"):
+                    out.append(f"{tid}: level {t.get('level')} needs evidence on {need} platform(s), has {len(have)}")
+            else:
+                miss = [p for p in plats if p not in have]
+                if miss and not t.get("platform_note"):
+                    out.append(f"{tid}: nothing shown on {', '.join(miss)} and no platform_note saying why")
     if not [c for c in cases if c.get("kind") == "Smoke"]:
         out.append("no Smoke case (the app's main journey still works on this build)")
+
+
+def diff_needs(qa, tid, lv):
+    """Why this ticket's diff needs the level named by levels.diff_needs (native code, a dependency, or a path
+    matching levels.large_paths), [] when it does not, None when the diff can not be read. Reads the whole
+    diff base..commit (in a batch every ticket's level is checked against it) plus the repro's fix_files."""
+    b = qa.get("build") or {}
+    files = [f for r in (qa.get("proof") or {}).get("repro", []) if r.get("ticket") == tid for f in r.get("fix_files") or []]
+    if not (b.get("base") and b.get("commit")):
+        return None
+    try:
+        files += git("diff", "--name-only", b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd")).splitlines()
+    except (Exception, SystemExit):
+        return None
+    extra = re.compile(lv["large_paths"]) if lv.get("large_paths") else None
+    why = []
+    for f in files:
+        if TESTISH.search(f):
+            continue
+        if NATIVE.search(f) or f.endswith(("package.json", "bun.lock", "yarn.lock", "package-lock.json")) \
+                or (extra and extra.search(f)):
+            why.append(f)
+    return why
+
+
+def check_levels(qa, out):
+    """Each ticket names its check level; the level says which checklist items must be answered, on how many
+    platforms, whether a video is allowed and whether the design is compared. The level can not be lower than
+    the diff needs. No `levels` in config.json: nothing to check."""
+    lv = levels()
+    if not lv:
+        return
+    names = list(lv.get("levels", {}))
+    items = lv.get("items", {})
+    case_ids = {c.get("id") for c in qa.get("cases", [])} | \
+               {h.get("id") for h in ((qa.get("qa") or {}).get("hand_tests") or [])}  # a real-phone pass is a hand test
+    for t in qa.get("tickets", []):
+        level = t.get("level")
+        spec = level_spec(lv, level)
+        if spec is None:
+            out.append(f"{t['id']}: level missing or unknown ('{level}'): one of {', '.join(names)}, "
+                       f"chosen by the code the change touches")
+            continue
+        top = lv.get("diff_needs")
+        top_spec = level_spec(lv, top)
+        if top and top_spec is None:
+            out.append(f"levels.json: diff_needs names '{top}', not one of {', '.join(names)}")
+        elif top and spec.get("rank", 0) < top_spec.get("rank", 0) and not t.get("level_reason"):
+            why = diff_needs(qa, t["id"], lv)
+            if why is None:
+                out.append(f"{t['id']}: cannot read the diff build.base..build.commit (set build.base, build.commit, "
+                           f"proof.cwd): level {level} can not be checked against it")
+            elif why:
+                out.append(f"{t['id']}: level {level}, but the diff touches {why[:4]}: that needs level {top} "
+                           f"(or tickets[].level_reason)")
+        want = spec.get("checklist", [])
+        want = list(items) if want == "all" else want
+        got = t.get("checklist") or {}
+        for k in want:
+            v = str(got.get(k, "")).strip()
+            if not v:
+                out.append(f"{t['id']}: checklist '{k}' ({items.get(k, '')}) missing: 'pass: <case id>' or 'n/a: <why>'")
+            elif re.match(r"(?i)^n/?a\s*[:(—-]\s*\S", v):
+                continue
+            elif re.match(r"(?i)^pass\b", v):
+                if not set(re.split(r"[\s,;:()]+", v[4:])) & case_ids:
+                    out.append(f"{t['id']}: checklist '{k}' says pass but names no case or hand test of this run "
+                               f"(pass: <case id>)")
+            else:
+                out.append(f"{t['id']}: checklist '{k}' is '{v[:40]}': write 'pass: <case id>' or 'n/a: <why>'")
+        for k in got:
+            if k not in items:
+                out.append(f"{t['id']}: checklist item '{k}' is not one of {', '.join(items)}")
+        if spec.get("figma"):
+            f = str(t.get("figma", ""))
+            if not (f.startswith("http") or re.match(r"(?i)^none\s*:\s*\S", f)):
+                out.append(f"{t['id']}: level {level} is checked against the design: tickets[].figma is the Figma node "
+                           f"link, or 'none: <why>' (ask BA/Design when the ticket has none)")
+
+
+def check_ready_limit(qa, out):
+    """At most N tickets per project wait for QA. ready_limit.cmd gets this run's ticket ids and prints the ids
+    already in Ready for Test, one per line; it fails (exit non-zero) on an id it can not place. The project is
+    the id's key prefix (MD-12 -> MD)."""
+    rl = config().get("ready_limit") or {}
+    if not rl.get("max") or not rl.get("cmd"):
+        return
+    import shlex
+    ids = [t["id"].lstrip("#") for t in qa.get("tickets", [])]
+    cmd = os.path.expanduser(rl["cmd"]) + " " + " ".join(shlex.quote(i) for i in ids)
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=180)
+    except Exception as e:
+        out.append(f"ready_limit: `{rl['cmd']}` did not answer ({e}): cannot tell how many tickets wait for QA")
+        return
+    if r.returncode:
+        out.append(f"ready_limit: `{rl['cmd']}` failed ({(r.stderr or r.stdout).strip()[:200]}): cannot tell how "
+                   f"many tickets wait for QA")
+        return
+    waiting = {x.strip().lstrip("#") for x in r.stdout.splitlines() if x.strip()}
+    project = lambda i: (re.match(r"([A-Za-z][A-Za-z0-9_]*)-\d+$", i) or re.match(r"()", "")).group(1).upper()
+    for proj in sorted({project(i) for i in ids}):
+        after = {i for i in waiting | set(ids) if project(i) == proj}
+        if len(after) > int(rl["max"]):
+            out.append(f"Ready for Test{' in ' + proj if proj else ''} would hold {len(after)} tickets, at most "
+                       f"{rl['max']}: cross-check another developer's ticket before handing over more "
+                       f"(waiting: {', '.join(sorted(after - set(ids)))})")
 
 
 EDGE_MAX, REGRESSION_MAX, FILMED_MAX = 3, 2, 3
@@ -339,10 +605,21 @@ def next_steps(qa, out, stage):
     split = batch_split(qa)
     if split:
         steps.insert(0, split)
+    if config().get("fingerprint") and not b.get("fingerprint"):
+        steps.append("writer: `verdict.py ships qa.json --write` (runtime fingerprint, base vs head: OTA or binary)")
+    if any(x.startswith("ota_first") for x in out):
+        steps.append(("writer: publish the OTA" if config().get("ota_publish") == "auto" else
+                      "writer: ask the user, then publish the OTA") +
+                     " to QA's channel; `verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> "
+                     "--channel <ch>`; build.channel ota, build.ref the update id; the evidence is shot on it")
+    if any("level" in x or "checklist" in x for x in out):
+        steps.append("writer: set tickets[].level and answer its checklist (pass: <case id> or n/a: <why>)")
     left = [c.get("id") for c in qa.get("cases", []) if c.get("kind") != "Machine"
             and str(c.get("result", "")).lower() not in PASSES]
     if left:
-        steps.append(f"verifier(s), one per area: film {len(left)} case(s): {' '.join(left)}; "
+        what = ("shoot a screenshot grid per case (`grid.py`), a video only for cases with video_reason"
+                if evidence_mode() == "grid" else "film")
+        steps.append(f"verifier(s), one per area: {what}: {len(left)} case(s): {' '.join(left)}; "
                      f"Machine cases take their result from proof.log")
     steps.append(f"the same verifier: `verdict.py record qa.json --stage merge`, then `--stage ready` "
                  f"(no separate gate round)")
@@ -375,6 +652,11 @@ def check_handoff(qa, out):
     for k in ("version", "channel", "bundle", "commit") + (() if b.get("channel") == "local" else ("ref",)):
         if not b.get(k):
             out.append(f"build.{k} missing (QA asks which build has the fix)")
+    fpc = config().get("fingerprint")
+    if b.get("ships") == "ota" and fpc and not (b.get("base") and b.get("commit")):
+        out.append("build.base and build.commit are needed to check an OTA against the diff and the fingerprint")
+    if b.get("fingerprint") and fpc and fpc.get("install") and not b["fingerprint"].get("deps_installed"):
+        out.append("build.fingerprint was taken without fingerprint.install: `verdict.py ships qa.json --write` again")
     if b.get("ships") not in ("ota", "binary", "deploy", "none"):
         out.append("build.ships missing: ota, binary, deploy or none (what QA gets); `verdict.py ships qa.json` reads the diff")
     elif b.get("base") and b.get("commit"):
@@ -382,8 +664,41 @@ def check_handoff(qa, out):
             want, why = suggest_channel(b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd"))
         except Exception:
             want, why = None, []
-        if want == "binary" and b["ships"] == "ota" and not b.get("ships_reason"):
-            out.append(f"build.ships is ota but the diff needs a binary ({'; '.join(why)}); fix it or give build.ships_reason")
+        fp = b.get("fingerprint") or {}
+        cwd = (qa.get("proof") or {}).get("cwd")
+        try:
+            here = f"{full_sha(b['base'], cwd=cwd)}..{full_sha(b['commit'], cwd=cwd)}"
+        except (Exception, SystemExit):
+            here = None
+        if fp and here and fp.get("commits") != here:
+            out.append("build.fingerprint was taken on another base or commit: `verdict.py ships qa.json --write` again")
+            fp = {}
+        changed = [p for p, v in fp_platforms(fp).items() if v.get("base") != v.get("head")]
+        native = bool(why) and why[0].startswith("native files changed")
+        deps_seen = bool(fp) and bool(fp.get("deps_installed"))
+        if b["ships"] == "ota" and changed:
+            out.append(f"build.ships is ota but the runtime fingerprint changed on {', '.join(changed)}: QA needs a new binary")
+        elif b["ships"] == "ota" and config().get("fingerprint") and not fp:
+            out.append("build.fingerprint missing: `verdict.py ships qa.json --write` compares base and head before an OTA")
+        elif want == "binary" and b["ships"] == "ota" and not b.get("ships_reason") and (native or not deps_seen):
+            note = (" (an unchanged fingerprint does not cover plugin or patch files)" if fp and native else
+                    " (the fingerprint hashed the same installed deps on both sides: set fingerprint.install)" if fp else "")
+            out.append(f"build.ships is ota but the diff needs a binary ({'; '.join(why)}); fix it or give build.ships_reason"
+                       + note)
+    if is_ota_first(b):
+        if b.get("channel") != "ota" or not b.get("ref"):
+            out.append("ota_first: a JS fix reaches QA as an OTA before the evidence is shot: publish it, set "
+                       "build.channel to ota and build.ref to the update id, then shoot on the build QA has")
+        sha = b.get("commit", "")
+        try:
+            full = full_sha(sha, cwd=(qa.get("proof") or {}).get("cwd")) if sha else ""
+        except SystemExit:
+            full = sha
+        shipped_ = full and (pending_publish(full, qa.get("_path", "")) or
+                             any(e.get("published") for e in records(vload(full)) if same_qa(e, qa.get("_path", ""))))
+        if not shipped_:
+            out.append("ota_first: no `verdict.py shipped qa.json -- ota --url .. --runtime .. --platform ..` yet: "
+                       "artifact_check proves the OTA QA installs is out and is this build")
     if b.get("channel") == "local":
         # A local release build counts for Ready when it is the same build QA gets:
         # same commit, same env file, release config, same runtime as what ships.
@@ -445,6 +760,8 @@ def run_checks(qa, stage):
     check_cases(qa, out, stage)
     if stage == "ready":
         check_handoff(qa, out)
+        check_levels(qa, out)
+        check_ready_limit(qa, out)
     w, v = qa.get("writer", ""), qa.get("verifier", "")
     if not w:
         out.append("writer missing: the session or agent id that wrote the change")
@@ -786,6 +1103,60 @@ def prove(qa, pr, log):
     sys.exit(rc or (0 if rep_ok else 3))
 
 
+def json_at(text, path):
+    v = json.loads(text)
+    for k in path.split("."):
+        v = v[int(k)] if isinstance(v, list) else v[k]
+    return str(v)
+
+
+def fingerprints(qa):
+    """config.json `fingerprint`: {"cmd": "... {platform} ...", "cwd": "<dir in the repo>", "json_path":
+    "data.hash", "platforms": [...], "install": "<command>"}. Runs the command in a throwaway worktree of
+    build.base and of build.commit and returns {platform: {"base": hash, "head": hash}, "commits":
+    "<base>..<head>", "deps_installed": bool}. The worktrees get the deps of the current checkout (cloned
+    like `prove`), so both sides hash the same installed native modules: only with `install` (run in each
+    worktree first, e.g. `bun install --frozen-lockfile`) does the hash see a dependency change."""
+    fpc = config().get("fingerprint")
+    if not fpc:
+        return None
+    b = qa.get("build") or {}
+    top = git("rev-parse", "--show-toplevel", cwd=(qa.get("proof") or {}).get("cwd"))
+    plats = fpc.get("platforms") or [p for p in qa.get("platforms", ["ios", "android"]) if p in ("ios", "android")]
+    res, shas = {}, []
+    for side, ref in (("base", b.get("base")), ("head", b.get("commit"))):
+        if not ref:
+            sys.exit(f"build.{'base' if side == 'base' else 'commit'} missing: the fingerprint compares base and head")
+        sha = full_sha(ref, cwd=top)
+        shas.append(sha)
+        wt = Worktree(top, sha, {"clone": fpc.get("clone") or []})
+        try:
+            if fpc.get("install"):
+                r = subprocess.run(fpc["install"], shell=True, cwd=wt.path, capture_output=True, text=True, timeout=1800)
+                if r.returncode:
+                    sys.exit(f"fingerprint install at {side} {sha[:10]} exited {r.returncode}: {(r.stdout + r.stderr)[-600:]}")
+            for plat in plats:
+                cmd = fpc["cmd"].replace("{platform}", plat)
+                r = subprocess.run(cmd, shell=True, cwd=os.path.join(wt.path, fpc.get("cwd", ".")),
+                                   capture_output=True, text=True, timeout=900)
+                if r.returncode:
+                    sys.exit(f"fingerprint at {side} {sha[:10]} ({plat}) exited {r.returncode}: {(r.stdout + r.stderr)[-600:]}")
+                try:
+                    h = json_at(r.stdout, fpc["json_path"]) if fpc.get("json_path") else r.stdout.strip().splitlines()[-1]
+                except Exception:
+                    sys.exit(f"fingerprint at {side} ({plat}): no hash in its output: {r.stdout[-300:]}")
+                res.setdefault(plat, {})[side] = h.strip()
+        finally:
+            wt.close()
+    res["commits"] = "..".join(shas)
+    res["deps_installed"] = bool(fpc.get("install"))
+    return res
+
+
+def fp_platforms(fp):
+    return {p: v for p, v in (fp or {}).items() if isinstance(v, dict)}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -798,7 +1169,7 @@ def main():
     s.add_argument("--ticket", default="")
     s = sub.add_parser("waive"); s.add_argument("sha"); s.add_argument("--quote", required=True)
     s.add_argument("--ticket", action="append", default=[])
-    s = sub.add_parser("ships"); s.add_argument("qa")
+    s = sub.add_parser("ships"); s.add_argument("qa"); s.add_argument("--write", action="store_true")
     s = sub.add_parser("shipped"); s.add_argument("qa"); s.add_argument("--ref", default="")
     s.add_argument("--quote", default="")
     argv = sys.argv[1:]
@@ -810,7 +1181,31 @@ def main():
         qa = load_qa(a.qa)
         b = qa.get("build") or {}
         want, why = suggest_channel(b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd"))
+        fp = fingerprints(qa) if want in ("ota", "binary") and not (why and "no OTA library" in why[0]) else None
+        if fp is not None:
+            changed = [p for p, v in fp_platforms(fp).items() if v.get("base") != v.get("head")]
+            native = want == "binary" and why and why[0].startswith("native files changed")
+            deps = want == "binary" and why and why[0].startswith("dependency files changed")
+            if changed:
+                want, why = "binary", [f"runtime fingerprint changed on {', '.join(changed)}"] + [f"(diff: {w})" for w in why]
+            elif deps and not fp["deps_installed"]:
+                why = why + ["runtime fingerprint unchanged, but both worktrees hashed the same installed deps: "
+                             "set fingerprint.install so each side installs its own lockfile"]
+            elif native:
+                # the fingerprint does not hash every config plugin's code: db2d1ce1 patched ExponeaSDK at pod
+                # install through withBloomreach.js and kept the same fingerprint
+                why = why + ["runtime fingerprint unchanged, but it does not hash every plugin or patch file: a binary"]
+            else:
+                want, why = "ota", ["runtime fingerprint unchanged on " + ", ".join(fp_platforms(fp))] + [f"(diff: {w})" for w in why]
         print(want + "\n" + "\n".join(f"- {w}" for w in why))
+        if a.write:
+            raw = json.load(open(a.qa))
+            if fp is not None:
+                raw.setdefault("build", {})["fingerprint"] = fp
+            raw.setdefault("build", {}).setdefault("ships", want)
+            json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
+            print(f"written to {a.qa}: build.fingerprint" + ("" if raw["build"]["ships"] == want else
+                  f" (build.ships stays {raw['build']['ships']}: change it yourself if the line above disagrees)"))
         return
 
     if a.cmd == "shipped":
@@ -819,8 +1214,12 @@ def main():
         sha = full_sha(b.get("commit", ""), cwd=(qa.get("proof") or {}).get("cwd"))
         top = vload(sha)
         e = ready_record(top, a.qa)
-        if not e:
+        early = not e and is_ota_first(b)
+        if not e and not early:
             sys.exit(f"no ready PASS from {a.qa} on {sha[:10]}: `shipped` only marks a verified build as out")
+        if early and not a.check_args:
+            sys.exit("ota_first: before the ready PASS only artifact_check counts: `shipped qa.json -- ota --url .. "
+                     "--runtime .. --platform ..`")
         rest = [x for x in a.check_args if x != "--"]
         if rest:
             chk = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "wreck-it", "scripts", "artifact_check.py")
@@ -828,6 +1227,13 @@ def main():
             print(r.stdout.strip() + ("\n" + r.stderr.strip() if r.stderr.strip() else ""))
             if r.returncode:
                 sys.exit("artifact_check failed: what QA would install is not the build that was verified")
+            try:
+                got_id = json.loads(r.stdout.strip().splitlines()[-1]).get("id")
+            except Exception:
+                got_id = None
+            if is_ota_first(b) and b.get("channel") == "ota" and b.get("ref") and got_id and not names_ref(b["ref"], got_id):
+                sys.exit(f"the OTA on the channel is {got_id}, build.ref is {b['ref']}: the evidence was shot on "
+                         f"another update")
             pub = {"how": "artifact_check", "args": rest, "result": r.stdout.strip()[-2000:]}
         elif a.ref == "none" and b.get("ships") == "none":
             pub = {"how": "nothing to ship"}
@@ -838,6 +1244,16 @@ def main():
         else:
             sys.exit("give artifact_check arguments after --, or --ref <build> --quote \"<the user's words saying it is out>\"")
         pub["at"] = time.strftime("%FT%TZ", time.gmtime())
+        if early:  # the OTA is out before the evidence; the ready record picks this up
+            os.makedirs(DIR, exist_ok=True)
+            try:
+                pend = json.load(open(pending_path(sha)))
+            except Exception:
+                pend = {}
+            pend[os.path.realpath(a.qa)] = pub
+            json.dump(pend, open(pending_path(sha), "w"), indent=1)
+            print(f"OTA recorded as out for {sha[:10]}: shoot the evidence on it, then record --stage ready")
+            return
         e["published"] = e.get("published", []) + [pub]  # e is inside `top`, so this edits the right record
         json.dump(top, open(vpath(sha), "w"), indent=1)
         print(f"published recorded for {sha[:10]}: the ticket can move (check --for resolve)")
@@ -879,6 +1295,8 @@ def main():
                          and e.get("published")), None)
             if prev:
                 entry["published"] = prev["published"]
+            elif pending_publish(sha, a.qa):
+                entry["published"] = [pending_publish(sha, a.qa)]
         vsave(sha, entry)
         print("\n".join(f"- {x}" for x in out) or f"PASS ({a.stage})" +
               (f"\nNext: {publish_step(qa.get('build') or {})}" if a.stage == "ready" else ""))
@@ -904,10 +1322,10 @@ def main():
                 qa = load_qa(e["qa"])
                 base = qa.get("build", {}).get("base")
                 if base:
-                    qa_files = set(git("diff", "--name-only", base, old).split())
+                    qa_files = set(git("diff", "--name-only", base, old).splitlines())
             except Exception:
                 pass
-            since = set(git("diff", "--name-only", old, sha).split())
+            since = set(git("diff", "--name-only", old, sha).splitlines())
             if qa_files and not (since & qa_files):
                 print(f"PASS via {old[:10]}: nothing since then touches the {len(qa_files)} files of the fix")
                 return

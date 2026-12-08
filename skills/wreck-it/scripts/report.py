@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Render what QA reads from qa.json: a report page (html-kit v2) and the ticket comment.
 
-  report.py html    <qa.json> [--out report.html]     the QA report; every case row links its clips
+  report.py html    <qa.json> [--out report.html]     the QA report; every case row links its grid and clips
   report.py comment <qa.json> [--ticket APP-1] [--status "Ready for Test"] [--out comment.md]
   report.py links   <qa.json> --set <CASE>-<platform>=<url> ...   store uploaded clip links in qa.json
   report.py publish <qa.json> --slug <prefix> [--visibility domain]
-        uploads every clip and still, then the report, through $WRECKIT_PUBLISH (default ~/.config/wreck-it/publish.sh:
+        uploads every grid page, clip and still, then the report, through $WRECKIT_PUBLISH (default ~/.config/wreck-it/publish.sh:
         `publish.sh <file> <slug> <visibility>` prints the link), stores the links, writes comment.md
 
 A clip cell shows its link once `links` has it, else the file name. "not filmed: <why>" is printed as
@@ -43,6 +43,71 @@ def _config(key, default=None):
         return json.load(open(os.path.expanduser("~/.config/wreck-it/config.json"))).get(key, default)
     except Exception:
         return default
+
+
+def _levels():
+    """The team's check levels (config.json `levels`, inline or a file next to it), for their labels."""
+    lv = _config("levels")
+    if isinstance(lv, str):
+        p = os.path.expanduser(lv)
+        p = p if os.path.isabs(p) else os.path.join(os.path.expanduser("~/.config/wreck-it"), lv)
+        try:
+            lv = json.load(open(p))
+        except Exception:
+            lv = None
+    return lv or {}
+
+
+def level_label(level):
+    spec = _levels().get("levels", {}).get(level) or {}
+    return spec.get("label") or str(level).capitalize()
+
+
+def checklist_lines(t):
+    """Each checklist answer in screen words: '<item>: ✅ (C2)' or '<item>: N/A (why)'."""
+    items = _levels().get("items", {})
+    out = []
+    for k, v in (t.get("checklist") or {}).items():
+        v = str(v).strip()
+        label = items.get(k, k)
+        m = re.match(r"(?i)^n/?a\s*[:(—-]\s*(.*?)\)?$", v)
+        if m:
+            out.append(f"{label}: N/A ({m.group(1)})")
+        else:
+            rest = re.sub(r"(?i)^pass\s*[:—-]?\s*", "", v)
+            out.append(f"{label}: ✅" + (f" ({rest})" if rest else ""))
+    return out
+
+
+def grid_record(qa, c):
+    """The grid.py record of a case, or {}."""
+    v = c.get("grid")
+    if not v:
+        return {}
+    p = v if os.path.isabs(v) else os.path.join(os.path.dirname(qa["_path"]), v)
+    try:
+        r = json.load(open(p))
+        r["_page"] = os.path.join(os.path.dirname(p), r.get("page", ""))
+        return r
+    except Exception:
+        return {}
+
+
+def grid_label(g):
+    n = len(g.get("rows", []))
+    d = len(g.get("devices", []))
+    return f"screenshots: {n} state{'s' if n != 1 else ''} × {d} device{'s' if d != 1 else ''}"
+
+
+def grid_cell(qa, c):
+    """The grid in a case row: its uploaded page, opened in a new tab, or its file name before publish."""
+    g = grid_record(qa, c)
+    if not g:
+        return "—"
+    url = qa.get("links", {}).get(f"{c['id']}-grid")
+    if url:
+        return f'▶ <a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{html.escape(grid_label(g))}</a>'
+    return f"{os.path.basename(g.get('_page', ''))} (not uploaded)"
 
 
 def clip_cell(label, url):
@@ -149,6 +214,9 @@ def page(qa, ticket=None):
          '<x-kpi-group>',
          f'<x-kpi heading="Cases passing" value="{passed}/{len(cases)}"></x-kpi>',
          f'<x-kpi heading="Videos ({" + ".join(PLAT.get(p, p) for p in plats(qa))})" value="{filmed}"></x-kpi>']
+    ngrid = sum(1 for c in cases if c.get("grid"))
+    if ngrid:
+        s.append(f'<x-kpi heading="Screenshot grids" value="{ngrid}"></x-kpi>')
     if pr.get("suites"):
         s.append(f'<x-kpi heading="Unit tests" value="{E(str(pr["suites"]))}"></x-kpi>')
     mu = pr.get("mutation")
@@ -171,21 +239,32 @@ def page(qa, ticket=None):
         for n in t.get("not_fixed", []):
             rows.append([E(t["id"]), "Not in this change", E(n.get("item", "")) + (f" → {E(n['ticket'])}" if n.get("ticket") else f" ({E(n.get('why', ''))})")])
     s.append(f'<x-section heading="Scope">{table(["Ticket", "Status", "Item"], rows)}</x-section>')
+    crow = [[E(t["id"]), E(level_label(t["level"])) if t.get("level") else "—",
+             "<br>".join(E(x) for x in checklist_lines(t)) or "—"] for t in ts if t.get("level") or t.get("checklist")]
+    if crow:
+        s.append(f'<x-section heading="Check level and checklist">{table(["Ticket", "Level", "Checklist"], crow)}</x-section>')
 
     # cases
     rows = []
     for c in cases:
         cells = []
         notes = [c.get("note", "")] if c.get("note") else []
+        g = grid_record(qa, c)
+        gurl = qa.get("links", {}).get(f"{c['id']}-grid")
         for p in plats(qa):
             v, why = cell(qa, c, p)
             if v:
                 cells.append(f'<x-link href="{E(v)}">{PLAT.get(p, p)}</x-link>' if v.startswith(("http", "/api/")) else E(os.path.basename(v)))
+            elif g and p in (g.get("platforms") or []):
+                cells.append("in the screenshots")
             else:
                 cells.append("not filmed")
                 if why:
                     notes.append(f"{PLAT.get(p, p)} not filmed: {why}")
         shows = f"{E(c.get('shows', ''))}<br><x-text color=\"muted\">Expected: {E(c.get('expected', ''))}</x-text>"
+        if g:
+            shows += (f'<br><x-link href="{E(gurl)}">{E(grid_label(g))}</x-link>' if gurl
+                      else f"<br>{E(grid_label(g))} ({E(os.path.basename(g.get('_page', '')))})")
         for i, st in enumerate(c.get("stills", [])):
             src = still_src(qa, c, i, st)
             cap = E(st.get("caption", "close-up"))
@@ -257,7 +336,7 @@ def page(qa, ticket=None):
          lambda x: [E(x.get("reviewer", "")), E(x.get("verdict", "")), E(x.get("points", ""))],
          "Each reviewer read the ticket and the code from one point of view, without the author's summary."
          if qa.get("reviews") else "")
-    sect("side_defects", "Side defects", ["What", "Ticket"], lambda x: [E(x.get("what", "")), E(x.get("ticket", ""))])
+    sect("side_defects", "Side defects", ["What", "Ticket"], lambda x: [E(x.get("what", "")) + (" (pre-existing)" if x.get("pre_existing") else ""), E(x.get("ticket", ""))])
     sect("dependencies", "Depends on", ["Ticket", "Status", "Note"],
          lambda x: [E(x.get("ticket", "")), E(x.get("status", "")), E(x.get("note", ""))])
     sect("questions", "Open questions", ["Question", "For", "Owner", "Answer"],
@@ -339,25 +418,49 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     L[0] += f"**{status}.** " + (summary if summary and one else f"Fixed: {fixed}." if fixed and one
                                  else qa.get("headline", ""))
     L.append("")
+    if one and ts and ts[0].get("level"):
+        L += [f"**Check level:** {level_label(ts[0]['level'])}", ""]
     L.append(f"**Build to test:** {b['qa_build']}." if b.get("qa_build") else
              f"**Build to test:** {b.get('version', '')} ({b.get('channel', '')} {b.get('ref', '')}).")
     L.append("")
     ids = ", ".join(h["id"] for h in hts)
-    L.append(f"**What QA does:** watch the videos, then test {ids} by hand (steps below)." if hts
-             else "**What QA does:** watch the videos. Nothing to test by hand.")
+    shown_ = [c for c in cases if str(c.get("kind", "")).lower() != "machine"]
+    grids = any(c.get("grid") for c in shown_)
+    videos = any(cell(qa, c, p)[0] for c in shown_ for p in plats(qa))
+    look = ("look at the screenshots and watch the videos" if grids and videos else
+            "look at the screenshots" if grids else "watch the videos")
+    L.append(f"**What QA does:** {look}, then test {ids} by hand (steps below)." if hts
+             else f"**What QA does:** {look}. Nothing to test by hand.")
     setup = setup_of(q, mine)
     if setup:
         L += ["", "**Before you start:**"] + [f"- {x}" for x in setup]
     side = [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]
     if side:
-        L += ["", "**Found during testing, filed as its own ticket:**"] + [f"- {x.get('ticket')}: {x.get('what')}" for x in side]
+        L += ["", "**Found during testing, filed as its own ticket:**"] + [
+            f"- {x.get('ticket')}" + (" (pre-existing, not caused by this change)" if x.get("pre_existing") else "")
+            + f": {x.get('what')}" for x in side]
     shown = [c for c in cases if str(c.get("kind", "")).lower() != "machine"]
     machine = [c for c in cases if str(c.get("kind", "")).lower() == "machine"]
     P = plats(qa)
-    if shown:
+    if shown and grids:
+        L += ["", "| # | What it shows | Result | Screenshots | Video |", "|---|---|---|---|---|"]
+    elif shown:
         L += ["", "| # | What the video shows | Result | " + " | ".join(PLAT.get(p, p) for p in P) + " |",
               "|---|---|---|" + "---|" * len(P)]
-    for c in shown:
+    for c in shown if grids else []:
+        vids = [clip_cell(f"{c['id']} {PLAT.get(p, p)}", v) if v.startswith(("/api/", "http")) else os.path.basename(v)
+                for p in P for v in [cell(qa, c, p)[0]] if v]
+        covered = set(grid_record(qa, c).get("platforms") or [])
+        miss = [PLAT.get(p, p) + (f" ({why})" if why else "") for p in P for v, why in [cell(qa, c, p)]
+                if not v and p not in covered]
+        text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "") + \
+            (f" **Not shown on:** {'; '.join(miss)}" if miss else "")
+        L.append(f"| {c['id']} | {text} | {c.get('result', '')} | {grid_cell(qa, c)} | {' · '.join(vids) or '—'} |")
+        for i, st in enumerate(c.get("stills", [])):
+            src = still_src(qa, c, i, st)
+            img = f"![{c['id']} still]({src})" if src.startswith(("http", "/api/")) else f"{os.path.basename(src)} (not uploaded)"
+            L.append(f"| {c['id']} | {st.get('caption', 'close-up')} |  | {img} |  |")
+    for c in [] if grids else shown:
         cells = []
         for p in P:
             v, why = cell(qa, c, p)
@@ -382,6 +485,15 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
         else:
             L += ["", "**Also checked by automated tests** (no video, nothing for QA to do):"] + \
                  [f"- {qa_text(c)}: {c.get('result', '')}" for c in machine]
+    for t in ts:
+        figma = str(t.get("figma", ""))
+        lines = checklist_lines(t)
+        if lines or figma:
+            L += ["", "**Checklist" + (f" ({t['id']})" if not one else "") + ":**"] + [f"- {x}" for x in lines]
+            if figma.startswith("http"):
+                L.append(f'- Design: <a href="{html.escape(figma, quote=True)}" target="_blank" rel="noopener">Figma</a>')
+            elif figma:
+                L.append("- Design: no Figma node (" + re.sub(r"(?i)^none\s*:\s*", "", figma) + ")")
     for h in hts:
         L += ["", f"**Test by hand, {h['id']}** ({h.get('device', '')}): {h['steps']}", "", f"**Expected:** {h['expected']}"]
     qs = [x for x in qa.get("questions", []) if mine(x) and audience(x) == "qa" and not x.get("answer")]
@@ -449,7 +561,25 @@ def main():
             json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)  # saved per file: a failure midway keeps what is up
             print(f"{key}: {url}")
 
+        def upload_grid(c):
+            """A grid page is a web page: it goes to the publisher, never attached (a tracker downloads an
+            attached .html instead of showing it)."""
+            g = grid_record(qa, c)
+            if not g:
+                return
+            key, f = f"{c['id']}-grid", g["_page"]
+            if not g.get("page") or not os.path.isfile(f):
+                sys.exit(f"{c['id']}: grid page {f} is missing: `grid.py compose` again")
+            sha = hashlib.sha256(open(f, "rb").read()).hexdigest()
+            if links.get(key) and shas.get(key) == sha:
+                return
+            links[key] = subprocess.check_output([pub, f, f"{a.slug}-{key}".lower(), a.visibility], text=True).strip().splitlines()[-1]
+            shas[key] = sha
+            json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
+            print(f"{key}: {links[key]}")
+
         for c in raw.get("cases", []):
+            upload_grid(c)
             for p in plats(qa):
                 upload(f"{c['id']}-{p}", c.get(p, ""))
             for i, st in enumerate(c.get("stills", [])):

@@ -11,8 +11,8 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 | Gate | What `verdict.py record --stage …` requires |
 |---|---|
 | `merge` | `proof.log` from `verdict.py prove` (a throwaway worktree of the commit, never your tree), exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every case filmed by `film.py` (non-empty, unchanged since compose, `--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case |
-| `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), `build.ships` (ota, binary, deploy, none) agreeing with the diff, plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language |
-| move the ticket | the ready PASS plus `verdict.py shipped`: artifact_check on the OTA or binary QA installs, or the user's own words that it is up. No refilm |
+| `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), or, with `ota_first`, on the OTA already out (`shipped` before the record, `build.ref` its id); `build.ships` (ota, binary, deploy, none) agreeing with the diff and the runtime fingerprint, plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language. With team rules: each ticket's check level and checklist, a grid or a clip with `video_reason` per case, clips within `video_max_seconds`, at most `ready_limit.max` tickets waiting for QA |
+| move the ticket | the ready PASS plus `verdict.py shipped`: artifact_check on the OTA or binary QA installs, or the user's own words that it is up. No refilm. With `ota_first` the OTA was recorded before the PASS, so the ticket moves at once |
 
 Hooks call `verdict.py check <sha> --for merge|resolve [--ticket X]`. A PASS on an earlier commit
 still counts when nothing since touches the files of the fix.
@@ -31,8 +31,8 @@ run the real system (the project's run or control skill, the device tool), and t
 
 > Prove or break this change at <head SHA>. Read the ticket yourself and add any case the ticket
 > asks for that `qa.json` misses; never drop or reword a case or its Expected. Run
-> `verdict.py prove qa.json`. Film every case with `film.py` (wreck-it, Step 2), with the proxy and
-> the crash watcher on for the whole run. Fill each result from your own run: Pass, Fail,
+> `verdict.py prove qa.json`. Show every case with `grid.py` or `film.py` (wreck-it, Step 2), with the
+> proxy and the crash watcher on for the whole run. Fill each result from your own run: Pass, Fail,
 > `Pass, known risk` (with the risk) or `Pass after a fix`. A defect you can name that a user would
 > hit makes the case Fail, even outside the ticket; put it in `bugs_found` or `side_defects`. If a
 > load-bearing part could not run, say BLOCKED and why. Then `verdict.py record qa.json --stage

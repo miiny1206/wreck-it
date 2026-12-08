@@ -1,6 +1,6 @@
 ---
 name: wreck-it
-description: "Test or verify a fix, ticket, diff, branch, release, app or service on the real system, and hand QA something they can act on without asking back. Use for \"test this properly\", \"verify the fix\", \"test before QA\", \"ready for test\", \"before release\", flaky tests. Performance and security testing only when the user asks for it. Every ticket ends with three things: machine proof (repro red on base, then the technique that fits the bug: property, model, fuzz, metamorphic, golden, contract, mutation), a few clear videos on the build QA gets (app, requests, step and result burned in), and a handoff that answers what QA would ask. Whole app or release: hunt mode."
+description: "Test or verify a fix, ticket, diff, branch, release, app or service on the real system, and hand QA something they can act on without asking back. Use for \"test this properly\", \"verify the fix\", \"test before QA\", \"ready for test\", \"before release\", flaky tests. Performance and security testing only when the user asks for it. Every ticket ends with three things: machine proof (repro red on base, then the technique that fits the bug: property, model, fuzz, metamorphic, golden, contract, mutation), evidence on the build QA gets (a screenshot grid of screens x devices, or a short video when the bug is in an interaction), and a handoff that answers what QA would ask. Whole app or release: hunt mode."
 ---
 
 # wreck-it
@@ -10,7 +10,10 @@ description: "Test or verify a fix, ticket, diff, branch, release, app or servic
 A ticket is done when three things exist, all in one file, `qa.json`:
 
 1. **Proof.** Machine tests that would fail without the change, run by a fresh verifier at the commit.
-2. **Film.** At most 10 cases per platform, filmed on the build QA gets. Each clip explains itself.
+2. **Evidence.** At most 10 cases per platform, shown on the build QA gets. Each case is a screenshot grid
+   (`grid.py`: one row per state, one column per device) or a clip (`film.py`). With `"evidence": "grid"` in
+   the team config, the grid is the default and a clip needs `video_reason`: the bug lives in an interaction
+   (scroll, swipe, animation, keyboard, a multi-step flow).
 3. **Handoff.** Everything QA would otherwise ask: scope, build, platforms, side defects, open
    questions with an owner, setup, dependencies.
 
@@ -19,9 +22,23 @@ another agent's prose. When QA asks back or reopens, a new check is added to the
 test to the repo, never a new paragraph here.
 
 Paths: `S=~/.claude/skills/wreck-it/scripts`, `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
-Session dir: `~/.claude/test-sessions/<repo>/<TICKET or batch name>/`, holding `qa.json`, `proof.log`
-and `clips/`. Team details (language, smoke list, hosts to stub, publisher) live in
-`~/.config/wreck-it/`, never in this skill.
+Session dir: `~/.claude/test-sessions/<repo>/<TICKET or batch name>/`, holding `qa.json`, `proof.log`,
+`grids/` and `clips/`. Team details (language, smoke list, hosts to stub, publisher, check levels, limits)
+live in `~/.config/wreck-it/`, never in this skill.
+
+## Team rules (`~/.config/wreck-it/config.json`)
+
+All optional; without them the skill works as described below with clips only. The gate reads them.
+
+| Key | What it does |
+|---|---|
+| `evidence: "grid"` | A screenshot grid is the default evidence; a clip needs `video_reason` |
+| `video_max_seconds` | The longest recording a clip may hold; `film.py compose` refuses a longer one |
+| `levels` | File (or object) of check levels: `levels.<name>` with `rank`, `label`, `platforms` (`all` or a number), `video` (false: none), `figma` (compare with the design), `checklist` (item keys or `all`); `items` (key: label QA reads); `diff_needs` (the level a native, dependency or `large_paths` diff needs) |
+| `ready_limit: {max, cmd}` | At most `max` tickets per project waiting for QA (the project is the id's key prefix, MD-12 -> MD); `cmd <ticket ids>` prints the ids already in Ready for Test and fails on an id it can not place |
+| `ota_first: true` | A fix that ships as an OTA is published first and the evidence is shot on it; `shipped` comes before the ready record |
+| `ota_publish: "auto"` | The agent publishes the OTA without asking (default: ask the user) |
+| `fingerprint: {cmd, cwd, json_path, platforms, install}` | `verdict.py ships --write` runs `cmd` (with `{platform}`) in worktrees of base and head; a changed hash means a binary. The worktrees get the current checkout's deps, so a dependency change is seen only when `install` (e.g. `bun install --frozen-lockfile`) runs in each first. An unchanged hash clears a dependency-only diff for an OTA (with `install`), never a diff with native, plugin or patch files: the fingerprint does not hash every plugin's code (db2d1ce1 patched a pod through a plugin and kept its fingerprint). The result is stored with the commits it was taken on; another base or commit means run it again |
 
 ## Roles
 
@@ -49,7 +66,13 @@ and `clips/`. Team details (language, smoke list, hosts to stub, publisher) live
    `qa` questions go in the QA comment; the rest are on the report page. Something the machine or a
    clip showed misbehaving (an SDK sending at the wrong time, a status set before the user answered) is
    not a question: confirm it on the real system, then file it as a bug ticket in `side_defects`.
-5. Pick the cases. Budget: 10 per platform per ticket, usually fewer.
+5. With `levels` in the team config: pick the ticket's **level** from the code the change touches, not the
+   ticket's size, and when unsure take the higher one (`tickets[].level`). The gate refuses a level below
+   what the diff needs (native code, a dependency, `large_paths`) unless `level_reason` says why. The level
+   says which checklist items to answer (`tickets[].checklist`: `"pass: <case id>"` or `"n/a: <why>"`), on how
+   many platforms, whether a video is allowed and whether the screens are compared with the design
+   (`tickets[].figma`: the node link, or `"none: <why>"`).
+6. Pick the cases. Budget: 10 per platform per ticket, usually fewer.
 
 | Kind | When | How many |
 |---|---|---|
@@ -101,9 +124,18 @@ Rules:
   and deletes the worktree. Only what is committed is proven; your open files are never touched.
   Commands are relative to `proof.cwd`; one that names a path inside your tree is refused.
 
-## Step 2: film
+## Step 2: evidence
 
-The build: a local release build of the exact commit, made the way the QA build is made (the CI env
+**OTA first** (`ota_first` in the team config). Run `verdict.py ships qa.json --write` first: with a
+`fingerprint` command it compares the runtime fingerprint of base and head. When it says `ota`, publish the
+OTA to QA's channel (ask the user unless `ota_publish` is `auto`), then
+`verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> --channel <ch>`; set
+`build.channel` to `ota` and `build.ref` to the update id. Install it on the build QA has and shoot the
+evidence there; every grid and clip `--build` names the commit and the update id, and `shipped` refuses
+when the update on the channel is not `build.ref`. The ticket moves as soon as the ready PASS is recorded.
+When it says `binary`, go on as below.
+
+The build otherwise: a local release build of the exact commit, made the way the QA build is made (the CI env
 source, release config, the runtime QA's binary has). It counts for merge **and** for Ready for Test:
 the run never waits for an upload, so it does not stall overnight. Record it in `build.same_as` (`env`,
 `runtime`, `config`). Build with the same env source as CI (its env vault, not only the checked-in env
@@ -136,8 +168,9 @@ the ready PASS, publishing is a separate, scripted step, never a refilm:
 Moving the ticket (`check --for resolve`, the ticket hook) needs the ready PASS plus `shipped`.
 
 Platform-specific code (native, a platform branch)
-is filmed on every platform; shared logic is filmed once, and the other cell says
-`not filmed: shared JS, same code path`. A clip on a simulator or emulator is fine when the
+is shown on every platform; shared logic is shown once, and the other cell says
+`not filmed: shared JS, same code path`. A level with `platforms: 1` needs one platform; a small change
+that touches a modal, the bottom of the screen or the safe area is still shot on both. A clip on a simulator or emulator is fine when the
 behaviour doesn't depend on hardware; push delivery, camera, biometrics, low RAM and real store
 billing go to a QA hand test on a real phone (`qa.hand_tests`, each with why).
 
@@ -149,7 +182,26 @@ delivery.
 mitmdump -p 8080 -s $S/wire_log.py --set wire_out=$DIR/wire.jsonl --set wire_stub="$(cat ~/.config/wreck-it/stub-hosts)"
 ```
 
-Per case:
+**Grid** (the default with `evidence: grid`). One row per state the ticket names (market, language, guest or
+signed in), one column per device of the team's fixed set; a design column (`--platform design`) puts the
+Figma node beside the screens. The page holds the screenshots, so it uploads as one file.
+
+```bash
+python3 $S/grid.py add $DIR/grids REPRO-01 --row "NL, guest" --device "Pixel 360dp" --platform android --shot s1.png
+python3 $S/grid.py add $DIR/grids REPRO-01 --row "NL, guest" --device "Figma" --platform design --shot node.png
+python3 $S/grid.py add $DIR/grids REPRO-01 --row "BE, signed in" --device "iPhone SE" --platform ios --shot s2.png \
+  --fail --note "total wraps under the button"      # a screen that misses Expected
+python3 $S/grid.py compose $DIR/grids REPRO-01 --shows "..." --expected "..." --result Pass \
+  --build "6.2.8-30 OTA 1a2b3c, commit abc1234" --row-result "NL, guest=Pass"
+```
+
+The case's `grid` is `grids/REPRO-01.json`. The gate checks the page is unchanged since compose, its record
+matches the copy inside the page, no screenshot is older than the commit, the build names the commit (and,
+with `ota_first`, the OTA), the result agrees with the case and the platforms are covered. A shot added with
+`--fail` stops a compose that says Pass. A new build starts over: `grid.py reset $DIR/grids REPRO-01`, then
+shoot again; shots never pile onto the ones from the old build.
+
+**Clip** (an interaction, at most `video_max_seconds`, one point per clip). Per case:
 
 ```bash
 <device> record start                      # agent-device / Playwright video / screen capture
@@ -188,7 +240,7 @@ counters at the bottom; a result card at the end. The case id and platform name 
 While filming, keep a crash watcher on (Android `adb logcat -b crash`, iOS `.ips` newer than the
 start, browser `pageerror`, service 5xx). A crash is a case result of Fail, whatever the case was.
 
-A case that fails: log it in `bugs_found`, fix it (the writer), add its test, rebuild, refilm. The
+A case that fails: log it in `bugs_found`, fix it (the writer), add its test, rebuild, shoot it again. The
 result becomes `Pass after a fix` and the note says which build had the bug.
 
 ## Step 3: handoff
@@ -203,6 +255,9 @@ python3 $S/report.py publish qa.json --slug app-153 --attach APP-153 --mention "
 
 **Small or large.** `--report auto` (the default) decides:
 
+Grid pages always go to the publisher (a tracker downloads an attached .html instead of showing it); the
+case row links them, opened in a new tab.
+
 - **Small** (at most 5 cases, at most 1 hand test, one ticket, no reviews or release blockers): no page.
   The clips and stills are attached to the ticket (`--attach`), and each one is alone in its table cell, so it
   plays inline in the comment; with `"comment_clips": "link"` in `config.json` each clip is instead a link that
@@ -214,6 +269,10 @@ python3 $S/report.py publish qa.json --slug app-153 --attach APP-153 --mention "
 
 Mention the person who has to act: the QA who reported the ticket (its author, or the Reporter
 field), and the owner of each open question. `--mention <user id>:<Name>` puts them at the top.
+
+The comment also carries the ticket's check level, its checklist answers (`Keyboard: ✅ (C2)`, `Push: N/A
+(why)`), the design link and side defects marked `pre_existing` (seen during testing, there before this
+change, filed as their own ticket).
 
 Post `comment.md` on the ticket and move the status. The comment and the report are in the
 language set in `~/.config/wreck-it/config.json` (default English; the gate rejects other text when
@@ -236,11 +295,15 @@ its items (tag questions, risks and hand tests with `ticket`, dependencies and s
  "tickets": [{"id": "APP-153", "kind": "bug", "title": "...", "summary": "one or two sentences QA reads first",
               "fixed": ["..."],
               "not_fixed": [{"item": "...", "ticket": "APP-170"}], "platform_note": "",
-              "film_reason": "only when more than 3 cases are filmed: why a machine cannot check them"}],
+              "film_reason": "only when more than 3 cases are filmed: why a machine cannot check them",
+              "level": "with levels: small|medium|large|reopen (the team's names)", "level_reason": "",
+              "checklist": {"keyboard": "pass: QA-02", "push": "n/a: no push on this screen"},
+              "figma": "https://figma.com/...node-id=... or none: <why>"}],
  "headline": "One or two sentences on what is true now.",
  "platforms": ["ios", "android"],
  "build": {"version": "6.2.8 (24)", "channel": "local|ota|binary|deploy", "ref": "filled by shipped, or the QA build id",
            "ships": "ota|binary|deploy|none", "ships_reason": "only when overriding `verdict.py ships`",
+           "fingerprint": {"ios": {"base": "<hash>", "head": "<hash>"}, "commits": "<base>..<head>", "deps_installed": true},
            "same_as": {"env": "CI env vault, staging", "runtime": "6.2.8", "config": "release", "compare": "optional: SAME"},
            "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
            "qa_build": "the build QA installs, filled when it is out: staging 6.2.8 (27), iOS and Android",
@@ -255,7 +318,9 @@ its items (tag questions, risks and hand tests with `ticket`, dependencies and s
                         "survivors_note": "4 equivalent", "survivors_unexplained": 0},
            "suites": "app 412/412"},
  "cases": [{"id": "REPRO-01", "ticket": "APP-153", "kind": "Repro", "shows": "...", "qa_text": "the same in screen words, for QA", "expected": "...",
-            "result": "Pass", "ios": "clips/REPRO-01-ios.mp4", "android": "not filmed: shared JS, same code path",
+            "result": "Pass", "grid": "grids/REPRO-01.json",
+            "ios": "clips/REPRO-01-ios.mp4 (a clip, only with video_reason)", "android": "not filmed: shared JS, same code path",
+            "video_reason": "the bug is in the swipe",
             "note": "", "watch_note": "only what QA must know to read this video right (a relaunch by the driver)",
             "stills": [{"src": "zoomed frame of evidence too small in the video", "caption": "status bar icon"}],
             "from_proof": "Edge only: the counterexample that showed the risk",
@@ -267,7 +332,7 @@ its items (tag questions, risks and hand tests with `ticket`, dependencies and s
         "steps": "...", "expected": "...", "why": "push delivery needs a real phone"}]},
  "questions": [{"q": "...", "owner": "a person's name", "audience": "qa|product|dev|customer",
                 "ticket": "APP-153", "answer": ""}],
- "side_defects": [{"what": "...", "ticket": "APP-171", "for": "APP-153"}],
+ "side_defects": [{"what": "...", "ticket": "APP-171", "for": "APP-153", "pre_existing": false}],
  "dependencies": [{"ticket": "APP-52", "status": "Need Info", "note": "..."}],
  "risks": [{"risk": "...", "what": "..."}],
  "release_blockers": [{"item": "publish package x", "why": "CI of every brand fails without it"}],
@@ -283,6 +348,10 @@ Empty lists are fine and say "I looked". Missing keys fail the gate. `verdict.py
 next steps in this order before what is missing; after a context compaction, follow that list.
 
 ## Batch: several tickets in one build
+
+With `ota_first`, a batch is one OTA: a few tickets, moved to Ready for Test as soon as it is out. Do not
+hold finished tickets back to hand them over together. `ready_limit` caps how many wait for QA; past it,
+cross-check another developer's ticket before handing over more.
 
 Batch only tickets that ship the same way. A native change in one ticket (a plugin, an extension,
 signing) rebuilds the build and refilms every ticket in it; JS-only tickets go in their own batch and

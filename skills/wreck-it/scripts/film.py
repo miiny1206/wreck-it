@@ -328,6 +328,15 @@ def static_request(w):
     return bool(STATIC_PATH.search(path) or (STATIC_HOST.search(w.get("host", "")) and "/api" not in path))
 
 
+def video_cap():
+    """video_max_seconds in ~/.config/wreck-it/config.json: the longest recording a clip may hold."""
+    try:
+        v = json.load(open(os.path.expanduser("~/.config/wreck-it/config.json"))).get("video_max_seconds")
+        return float(v) if v else None
+    except Exception:
+        return None
+
+
 def compose(a):
     d = a.dir
     name = a.name or live(d)
@@ -337,6 +346,10 @@ def compose(a):
     events = [json.loads(l) for l in open(os.path.join(d, name + ".events.jsonl"))] if os.path.exists(
         os.path.join(d, name + ".events.jsonl")) else []
     vw, vh, dur = probe(a.video)
+    cap = video_cap()
+    if cap and dur > cap + 0.5:
+        sys.exit(f"the recording is {dur:.0f}s; video_max_seconds in config.json is {cap}: one point per video, "
+                 f"trim it (ffmpeg -ss/-t) or show the screens in a grid (grid.py)")
     app_w = int(round(vw * APP_H / vh / 2)) * 2
     W, H = app_w + PANEL_W, APP_H + BAR_H
     hosts = re.compile(a.hosts) if a.hosts else None
@@ -441,7 +454,7 @@ def compose(a):
     shutil.rmtree(tmp, ignore_errors=True)
     meta.update({"clip": out, "result": result, "shows": a.shows, "expected": a.expected, "build": a.build,
                  "checks": [{"text": c["text"], "ok": c["ok"]} for c in checks_all], "requests": len(wires),
-                 "composed": time.time(), "sha256": file_sha256(out)})
+                 "composed": time.time(), "sha256": file_sha256(out), "seconds": round(dur, 2)})
     json.dump(meta, open(os.path.join(d, name + ".json"), "w"), indent=1)
     if os.path.exists(cur_path(d)) and open(cur_path(d)).read().strip() == name:
         os.remove(cur_path(d))
