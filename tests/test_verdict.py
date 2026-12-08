@@ -936,6 +936,36 @@ class TeamRules(Gate):
                                     s1=self.grid("S1", build=f"OTA 1a2b3c, commit {self.head[:7]}")))
         self.assertNotIn("does not name the OTA", self.record("merge").stdout)
 
+    def test_ota_first_group_with_one_update_per_platform(self):
+        """An OTA group publishes one update per platform: build.ref names each, shipped checks the platform's."""
+        self.config(ota_first=True)
+        refs = {"ios": "aaaaaaaa-1111-4000-8000-000000000001", "android": "bbbbbbbb-2222-4000-8000-000000000002"}
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref=refs)
+        for plat, upd in refs.items():
+            url = self.manifest_server(upd)
+            self.ok(self.run_v("shipped", self.qa_path, "--", "ota", "--url", url, "--runtime", "1.0", "--platform", plat))
+        url = self.manifest_server(refs["ios"])
+        r = self.run_v("shipped", self.qa_path, "--", "ota", "--url", url, "--runtime", "1.0", "--platform", "android")
+        self.assert_issue(r, "the evidence was shot on another update")
+
+    def test_ota_first_group_ref_without_the_platform(self):
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref={"ios": "aaaaaaaa-1111-4000-8000-000000000001"})
+        url = self.manifest_server("cccccccc-3333-4000-8000-000000000003")
+        r = self.run_v("shipped", self.qa_path, "--", "ota", "--url", url, "--runtime", "1.0", "--platform", "android")
+        self.assert_issue(r, "build.ref names no update for platform android")
+
+    def test_ota_first_evidence_names_every_update_of_the_group(self):
+        self.config(ota_first=True)
+        refs = {"ios": "aaaaaaaa-1111-4000-8000-000000000001", "android": "bbbbbbbb-2222-4000-8000-000000000002"}
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref=refs)
+        self.requa(cases=self.cases(c1=self.grid("C1", build=f"OTA aaaaaa, commit {self.head[:7]}"),
+                                    s1=self.grid("S1", build=f"OTA aaaaaa, commit {self.head[:7]}")))
+        self.assert_issue(self.record("merge"), "does not name the OTA bbbbbbbb-2222")
+        self.requa(cases=self.cases(c1=self.grid("C1", build=f"OTA ios aaaaaa android bbbbbb, commit {self.head[:7]}"),
+                                    s1=self.grid("S1", build=f"OTA ios aaaaaa android bbbbbb, commit {self.head[:7]}")))
+        self.assertNotIn("does not name the OTA", self.record("merge").stdout)
+
     def test_grid_of_another_case(self):
         self.config()
         self.grid_qa()

@@ -130,7 +130,7 @@ Rules:
 `fingerprint` command it compares the runtime fingerprint of base and head. When it says `ota`, publish the
 OTA to QA's channel (ask the user unless `ota_publish` is `auto`), then
 `verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> --channel <ch>`; set
-`build.channel` to `ota` and `build.ref` to the update id. Install it on the build QA has and shoot the
+`build.channel` to `ota` and `build.ref` to the update id (an object `{"ios": "<id>", "android": "<id>"}` when the publish made one update per platform). Install it on the build QA has and shoot the
 evidence there; every grid and clip `--build` names the commit and the update id, and `shipped` refuses
 when the update on the channel is not `build.ref`. The ticket moves as soon as the ready PASS is recorded.
 When it says `binary`, go on as below.

@@ -24,6 +24,12 @@ NOT_FILMED = re.compile(r"^not filmed\s*[:(—-]\s*(.*?)\)?$", re.I)
 E = html.escape
 
 
+
+def ref_text(b):
+    """build.ref for people: a string as it is, a per-platform object as "ios <id>, android <id>"."""
+    r = b.get("ref", "")
+    return ", ".join(f"{k} {v}" for k, v in r.items()) if isinstance(r, dict) else str(r or "")
+
 def _kit_url():
     """html-kit base URL: $WRECKIT_KIT_URL, else "kit_url" in ~/.config/wreck-it/config.json."""
     url = os.environ.get("WRECKIT_KIT_URL")
@@ -276,7 +282,7 @@ def page(qa, ticket=None):
     s.append(f'<x-section heading="Cases" description="Each video: the app on the left, requests on the right, '
              f'the step and counters at the bottom, a result card at the end.">'
              f'{table(["Case", "What it shows", "Result"] + [PLAT.get(p, p) for p in plats(qa)], rows)}'
-             f'<p>Build: {E(b.get("version", ""))}, {E(b.get("channel", ""))} {E(b.get("ref", ""))}, '
+             f'<p>Build: {E(b.get("version", ""))}, {E(b.get("channel", ""))} {E(ref_text(b))}, '
              f'{E(b.get("bundle", ""))}, commit <code>{E(b.get("commit", "")[:10])}</code>.</p>')
     for n in b.get("notes", []):
         s.append(f"<p>{E(n)}</p>")
@@ -421,7 +427,7 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     if one and ts and ts[0].get("level"):
         L += [f"**Check level:** {level_label(ts[0]['level'])}", ""]
     L.append(f"**Build to test:** {b['qa_build']}." if b.get("qa_build") else
-             f"**Build to test:** {b.get('version', '')} ({b.get('channel', '')} {b.get('ref', '')}).")
+             f"**Build to test:** {b.get('version', '')} ({b.get('channel', '')} {ref_text(b)}).")
     L.append("")
     ids = ", ".join(h["id"] for h in hts)
     shown_ = [c for c in cases if str(c.get("kind", "")).lower() != "machine"]

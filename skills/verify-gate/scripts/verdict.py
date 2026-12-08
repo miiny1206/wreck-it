@@ -305,9 +305,20 @@ def build_named(qa, text):
     sha = b.get("commit", "")
     if sha and not any(w in sha for w in re.findall(r"\b[0-9a-f]{7,40}\b", text or "")):
         return f"does not name commit {sha[:7]}"
-    if is_ota_first(b) and b.get("channel") == "ota" and b.get("ref") and not names_ref(b["ref"], text):
-        return f"does not name the OTA {b['ref']} (build.ref, or its first 6+ characters) it was shot on"
+    if is_ota_first(b) and b.get("channel") == "ota":
+        for ref in ota_refs(b).values():
+            if not names_ref(ref, text):
+                return f"does not name the OTA {ref} (build.ref, or its first 6+ characters) it was shot on"
     return None
+
+
+def ota_refs(b):
+    """build.ref as {platform: update id}. An OTA group holds one update per platform, so `ref` may be an object
+    ({"ios": "<id>", "android": "<id>"}); a string is the one update for every platform ("*")."""
+    r = b.get("ref")
+    if isinstance(r, dict):
+        return {k: v for k, v in r.items() if v}
+    return {"*": r} if r else {}
 
 
 def names_ref(ref, text):
@@ -1235,9 +1246,15 @@ def main():
                 got_id = json.loads(r.stdout.strip().splitlines()[-1]).get("id")
             except Exception:
                 got_id = None
-            if is_ota_first(b) and b.get("channel") == "ota" and b.get("ref") and got_id and not names_ref(b["ref"], got_id):
-                sys.exit(f"the OTA on the channel is {got_id}, build.ref is {b['ref']}: the evidence was shot on "
-                         f"another update")
+            refs = ota_refs(b)
+            if is_ota_first(b) and b.get("channel") == "ota" and refs and got_id:
+                plat = rest[rest.index("--platform") + 1] if "--platform" in rest[:-1] else None
+                want = refs.get(plat) or refs.get("*")
+                if not want:
+                    sys.exit(f"build.ref names no update for platform {plat}: give it as {{\"{plat}\": \"<update id>\", ...}}")
+                if not names_ref(want, got_id):
+                    sys.exit(f"the OTA on the channel is {got_id}, build.ref is {want}: the evidence was shot on "
+                             f"another update")
             pub = {"how": "artifact_check", "args": rest, "result": r.stdout.strip()[-2000:]}
         elif a.ref == "none" and b.get("ships") == "none":
             pub = {"how": "nothing to ship"}
