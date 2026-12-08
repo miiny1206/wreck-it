@@ -561,7 +561,15 @@ def main():
                 att = os.path.expanduser(os.environ.get("WRECKIT_ATTACH", "~/.config/wreck-it/attach.sh"))
                 url = subprocess.check_output([att, a.attach, f], text=True).strip().splitlines()[-1]
             else:
-                url = subprocess.check_output([pub, f, f"{a.slug}-{key}".lower(), a.visibility], text=True).strip().splitlines()[-1]
+                # The publisher keys a file by its name, and every run has a "SMOKE-01-ios.mp4": upload a
+                # copy named after this run, or it lands as a new version of another run's clip.
+                import shutil, tempfile
+                tmp = os.path.join(tempfile.mkdtemp(), f"{a.slug}-{os.path.basename(f)}".lower())
+                shutil.copyfile(f, tmp)
+                try:
+                    url = subprocess.check_output([pub, tmp, f"{a.slug}-{key}".lower(), a.visibility], text=True).strip().splitlines()[-1]
+                finally:
+                    shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
             links[key] = url
             shas[key] = sha
             json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)  # saved per file: a failure midway keeps what is up
