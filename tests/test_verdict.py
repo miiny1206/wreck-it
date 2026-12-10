@@ -641,7 +641,10 @@ LEVELS = {
     "diff_needs": "large",
     "large_paths": r"(^|/)native_bits/",
     "levels": {
-        "small": {"rank": 0, "label": "Small", "platforms": 1, "video": False, "figma": True, "checklist": []},
+        "fast": {"rank": -1, "label": "Fast", "platforms": 0, "machine_only": True, "fresh_verifier": False,
+                 "video": False, "figma": False, "checklist": []},
+        "small": {"rank": 0, "label": "Small", "platforms": 1, "fresh_verifier": False, "video": False, "figma": True,
+                  "checklist": []},
         "medium": {"rank": 1, "label": "Medium", "checklist": ["keyboard", "account"]},
         "large": {"rank": 2, "label": "Large", "checklist": "all"},
     },
@@ -1041,6 +1044,62 @@ class TeamRules(Gate):
         self.fp_repo("aaa\n")
         self.assertEqual(self.prove().returncode, 0, self.log())
         self.assert_issue(self.record(), "build.fingerprint missing")
+
+    def test_machine_only_fast_level_passes_without_device_evidence_or_smoke(self):
+        self.levels_cfg()
+        self.std_repo()
+        t = [{"id": "APP-1", "kind": "bug", "fixed": ["empty input handled"], "level": "fast"}]
+        m = [{"id": "M1", "kind": "Machine", "shows": "empty input repro", "expected": "returns {}",
+              "result": "pass", "covered_by": "python3 test_bug.py"}]
+        self.qa(tickets=t, cases=m, build__ships="none")
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        # Writer can record fast level directly (fresh_verifier=False), and ready PASS settles merge too
+        r = self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "agent-writer")
+        self.ok(r)
+        self.assertEqual(self.run_v("check", self.head, "--for", "merge").returncode, 0)
+
+    def test_machine_only_fast_level_rejected_on_sensitive_diff_even_at_merge(self):
+        self.levels_cfg()
+        self.make_repo({"calc.py": BUGGY}, {"calc.py": FIXED, "test_bug.py": GOOD_TEST, "native_bits/x.js": "1"})
+        t = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "fast"}]
+        m = [{"id": "M1", "kind": "Machine", "shows": "s", "expected": "e", "result": "pass", "covered_by": "test_bug.py"}]
+        self.qa(tickets=t, cases=m, build__ships="none")
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        r = self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "agent-writer")
+        self.assert_issue(r, "that needs level large")
+        self.assertIn("the verifier is the writer", r.stdout)
+
+    def test_small_level_allows_writer_when_fresh_verifier_is_false_but_medium_still_requires_fresh(self):
+        self.levels_cfg()
+        t_small = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "small", "figma": "https://figma.com/x?node-id=1"}]
+        self.grid_qa(tickets=t_small)
+        self.requa(cases=self.cases(c1=self.grid("C1", platforms=("ios",)), s1=self.grid("S1", platforms=("ios",))))
+        self.ok(self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "agent-writer"))
+        t_med = [{"id": "APP-1", "kind": "bug", "fixed": ["x"], "level": "medium",
+                  "checklist": {"keyboard": "pass: C1", "account": "n/a: none"}}]
+        self.requa(tickets=t_med, cases=self.cases())
+        self.assert_issue(self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "agent-writer"),
+                          "the verifier is the writer")
+
+    def test_fingerprint_skip_js_only_skips_pure_js(self):
+        pkg = '{"dependencies": {"react-native": "1", "expo": "1", "expo-updates": "1"}}'
+        self.make_repo({"package.json": pkg, "src/a.js": "1", "calc.py": BUGGY},
+                       {"src/a.js": "2", "calc.py": FIXED, "test_bug.py": GOOD_TEST})
+        # Deliberately broken cmd: proves fingerprint command is NOT executed for pure-JS diffs
+        self.config(fingerprint={"cmd": "exit 99", "platforms": ["ios"], "skip_js_only": True})
+        self.qa(cases=self.cases(), build__ships="ota")
+        r = self.run_v("ships", self.qa_path, "--write")
+        self.ok(r)
+        self.assertTrue(r.stdout.startswith("ota"), r.stdout)
+        self.assertIn("skip_js_only", r.stdout)
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.ok(self.record("ready"))
+
+    def test_fingerprint_skip_js_only_still_runs_on_dep_change(self):
+        self.fp_repo("aaa\n")
+        self.config(fingerprint={"cmd": "cat fp.txt", "platforms": ["ios"], "install": "touch installed.txt", "skip_js_only": True})
+        self.assertEqual(self.prove().returncode, 0, self.log())
+        self.assert_issue(self.record("ready"), "build.fingerprint missing")
 
 
 GRID = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "grid.py")

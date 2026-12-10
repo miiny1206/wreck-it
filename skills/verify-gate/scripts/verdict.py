@@ -401,12 +401,66 @@ def level_spec(lv, level):
     return (lv or {}).get("levels", {}).get(level) if level else None
 
 
+def ticket_level_spec(lv, ticket):
+    return level_spec(lv, (ticket or {}).get("level")) or {}
+
+
+def is_machine_only(qa):
+    """True when every ticket names a level with machine_only=true (e.g. fast/chore: lint, docs, pure logic)."""
+    lv = levels()
+    ts = qa.get("tickets") or []
+    return bool(lv and ts) and all(ticket_level_spec(lv, t).get("machine_only") is True for t in ts)
+
+
+def level_escalation_reasons(qa, t, lv):
+    """Return non-empty reason list (or None if diff unreadable) when `t`'s level is below levels.diff_needs."""
+    top = lv.get("diff_needs")
+    top_spec = level_spec(lv, top)
+    spec = ticket_level_spec(lv, t)
+    if not (top and top_spec) or spec.get("rank", 0) >= top_spec.get("rank", 0) or t.get("level_reason"):
+        return []
+    return diff_needs(qa, t["id"], lv)
+
+
+def needs_fresh_verifier(qa):
+    """Fresh verifier is required by default; a level may set fresh_verifier=false for low-risk changes unless
+    the diff escalates it to levels.diff_needs."""
+    lv = levels()
+    ts = qa.get("tickets") or []
+    if not (lv and ts):
+        return True
+    if any(ticket_level_spec(lv, t).get("fresh_verifier", True) for t in ts):
+        return True
+    for t in ts:
+        why = level_escalation_reasons(qa, t, lv)
+        if why is None or why:
+            return True
+    return False
+
+
+def fingerprint_skipped_for_js(qa, want=None):
+    """True when fingerprint.skip_js_only is enabled and the diff touches only JS/assets (no native/deps)."""
+    fpc = config().get("fingerprint") or {}
+    if not (fpc and fpc.get("skip_js_only")):
+        return False
+    if want is None:
+        b = qa.get("build") or {}
+        if not (b.get("base") and b.get("commit")):
+            return False
+        try:
+            want, _ = suggest_channel(b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd"))
+        except Exception:
+            return False
+    return want == "ota"
+
+
 def check_cases(qa, out, stage):
     cases = qa.get("cases", [])
     ct = commit_time(qa)
     plats = qa.get("platforms", ["ios", "android"])
     grid_mode = evidence_mode() == "grid"
     lv = levels()
+    machine_only = is_machine_only(qa)
     if not cases:
         out.append("no cases")
     tickets = {t["id"]: t for t in qa.get("tickets", [])}
@@ -441,21 +495,22 @@ def check_cases(qa, out, stage):
         if str(c.get("result", "")).lower() not in PASSES:
             out.append(f"{c.get('id')}: result '{c.get('result')}'")
     for tid, t in tickets.items():
+        spec = ticket_level_spec(lv, t) if lv else {}
+        t_machine = spec.get("machine_only") is True
         kinds = {c.get("kind") for c in cases if (c.get("ticket") or tid) == tid}
-        if t.get("kind") == "bug" and "Repro" not in kinds:
+        if t.get("kind") == "bug" and not t_machine and "Repro" not in kinds:
             out.append(f"{tid}: bug without a Repro case (the reported steps, shown on the fixed build)")
-        if stage == "ready":
-            spec = level_spec(lv, t.get("level")) or {}
+        if stage == "ready" and not t_machine:
             need = spec.get("platforms", "all")
             have = filmed.get(tid, set())
             if isinstance(need, int):
-                if len(have & set(plats)) < need and not t.get("platform_note"):
+                if need > 0 and len(have & set(plats)) < need and not t.get("platform_note"):
                     out.append(f"{tid}: level {t.get('level')} needs evidence on {need} platform(s), has {len(have)}")
             else:
                 miss = [p for p in plats if p not in have]
                 if miss and not t.get("platform_note"):
                     out.append(f"{tid}: nothing shown on {', '.join(miss)} and no platform_note saying why")
-    if not [c for c in cases if c.get("kind") == "Smoke"]:
+    if not machine_only and not [c for c in cases if c.get("kind") == "Smoke"]:
         out.append("no Smoke case (the app's main journey still works on this build)")
 
 
@@ -620,7 +675,7 @@ def next_steps(qa, out, stage):
     split = batch_split(qa)
     if split:
         steps.insert(0, split)
-    if config().get("fingerprint") and not b.get("fingerprint"):
+    if config().get("fingerprint") and not b.get("fingerprint") and not fingerprint_skipped_for_js(qa):
         steps.append("writer: `verdict.py ships qa.json --write` (runtime fingerprint, base vs head: OTA or binary)")
     if any(x.startswith("ota_first") for x in out):
         steps.append(("writer: publish the OTA" if config().get("ota_publish") == "auto" else
@@ -636,8 +691,7 @@ def next_steps(qa, out, stage):
                 if evidence_mode() == "grid" else "film")
         steps.append(f"verifier(s), one per area: {what}: {len(left)} case(s): {' '.join(left)}; "
                      f"Machine cases take their result from proof.log")
-    steps.append(f"the same verifier: `verdict.py record qa.json --stage merge`, then `--stage ready` "
-                 f"(no separate gate round)")
+    steps.append("verifier: `verdict.py record qa.json --stage ready` (one PASS settles both merge and ready)")
     steps.append("after PASS ready: report.py html/comment (drafts), then " + publish_step(b))
     steps.append("after `shipped`: report.py publish, post the comment, move the ticket")
     return steps
@@ -693,7 +747,7 @@ def check_handoff(qa, out):
         deps_seen = bool(fp) and bool(fp.get("deps_installed"))
         if b["ships"] == "ota" and changed:
             out.append(f"build.ships is ota but the runtime fingerprint changed on {', '.join(changed)}: QA needs a new binary")
-        elif b["ships"] == "ota" and config().get("fingerprint") and not fp:
+        elif b["ships"] == "ota" and fpc and not fp and not fingerprint_skipped_for_js(qa, want):
             out.append("build.fingerprint missing: `verdict.py ships qa.json --write` compares base and head before an OTA")
         elif want == "binary" and b["ships"] == "ota" and not b.get("ships_reason") and (native or not deps_seen):
             note = (" (an unchanged fingerprint does not cover plugin or patch files)" if fp and native else
@@ -766,6 +820,29 @@ def check_handoff(qa, out):
             out.append(f"{len(bad)} text field(s) are not English, e.g. '{bad[0][:60]}'")
 
 
+def check_level_escalation(qa, out):
+    """Guard against claiming a low-risk level (machine_only or fresh_verifier=false) on a diff that needs diff_needs."""
+    lv = levels()
+    if not lv:
+        return
+    top = lv.get("diff_needs")
+    top_spec = level_spec(lv, top)
+    if not (top and top_spec):
+        return
+    for t in qa.get("tickets", []):
+        level = t.get("level")
+        spec = level_spec(lv, level)
+        if not spec or not (spec.get("machine_only") or spec.get("fresh_verifier") is False):
+            continue
+        why = level_escalation_reasons(qa, t, lv)
+        if why is None:
+            out.append(f"{t['id']}: cannot read the diff build.base..build.commit (set build.base, build.commit, "
+                       f"proof.cwd): level {level} can not be checked against it")
+        elif why:
+            out.append(f"{t['id']}: level {level}, but the diff touches {why[:4]}: that needs level {top} "
+                       f"(or tickets[].level_reason)")
+
+
 def run_checks(qa, stage):
     out = []
     if not qa.get("tickets"):
@@ -777,6 +854,8 @@ def run_checks(qa, stage):
         check_handoff(qa, out)
         check_levels(qa, out)
         check_ready_limit(qa, out)
+    else:
+        check_level_escalation(qa, out)
     w, v = qa.get("writer", ""), qa.get("verifier", "")
     if not w:
         out.append("writer missing: the session or agent id that wrote the change")
@@ -1196,7 +1275,12 @@ def main():
         qa = load_qa(a.qa)
         b = qa.get("build") or {}
         want, why = suggest_channel(b["base"], b["commit"], cwd=(qa.get("proof") or {}).get("cwd"))
-        fp = fingerprints(qa) if want in ("ota", "binary") and not (why and "no OTA library" in why[0]) else None
+        fpc = config().get("fingerprint") or {}
+        skip_fp = fingerprint_skipped_for_js(qa, want)
+        fp = (fingerprints(qa) if fpc and want in ("ota", "binary") and not skip_fp
+              and not (why and "no OTA library" in why[0]) else None)
+        if skip_fp:
+            why = why + ["runtime fingerprint skipped (skip_js_only: no native or dependency files changed)"]
         if fp is not None:
             changed = [p for p, v in fp_platforms(fp).items() if v.get("base") != v.get("head")]
             native = want == "binary" and why and why[0].startswith("native files changed")
@@ -1207,8 +1291,8 @@ def main():
                 why = why + ["runtime fingerprint unchanged, but both worktrees hashed the same installed deps: "
                              "set fingerprint.install so each side installs its own lockfile"]
             elif native:
-                # the fingerprint does not hash every config plugin's code: db2d1ce1 patched ExponeaSDK at pod
-                # install through withBloomreach.js and kept the same fingerprint
+                # the fingerprint does not hash every config plugin's code: a config plugin can patch a native pod
+                # at install time and keep the same fingerprint
                 why = why + ["runtime fingerprint unchanged, but it does not hash every plugin or patch file: a binary"]
             else:
                 want, why = "ota", ["runtime fingerprint unchanged on " + ", ".join(fp_platforms(fp))] + [f"(diff: {w})" for w in why]
@@ -1219,7 +1303,8 @@ def main():
                 raw.setdefault("build", {})["fingerprint"] = fp
             raw.setdefault("build", {}).setdefault("ships", want)
             json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
-            print(f"written to {a.qa}: build.fingerprint" + ("" if raw["build"]["ships"] == want else
+            wrote = "build.fingerprint" if fp is not None else f"build.ships={raw['build']['ships']}"
+            print(f"written to {a.qa}: {wrote}" + ("" if raw["build"]["ships"] == want else
                   f" (build.ships stays {raw['build']['ships']}: change it yourself if the line above disagrees)"))
         return
 
@@ -1302,7 +1387,7 @@ def main():
         qa = load_qa(a.qa)
         qa["verifier"] = a.verifier
         out = run_checks(qa, a.stage)
-        if a.verifier == qa.get("writer"):
+        if a.verifier == qa.get("writer") and needs_fresh_verifier(qa):
             out.append("the verifier is the writer: a fresh agent that did not write the change must record")
         sha = qa.get("build", {}).get("commit", "")
         sha = full_sha(sha, cwd=qa.get("proof", {}).get("cwd")) if sha else ""

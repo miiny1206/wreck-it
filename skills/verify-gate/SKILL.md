@@ -10,9 +10,15 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 
 | Gate | What `verdict.py record --stage …` requires |
 |---|---|
-| `merge` | `proof.log` from `verdict.py prove` (a throwaway worktree of the commit, never your tree), exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every case filmed by `film.py` (non-empty, unchanged since compose, `--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case |
-| `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), or, with `ota_first`, on the OTA already out (`shipped` before the record, `build.ref` its id); `build.ships` (ota, binary, deploy, none) agreeing with the diff and the runtime fingerprint, plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language. With team rules: each ticket's check level and checklist, a grid or a clip with `video_reason` per case, clips within `video_max_seconds`, at most `ready_limit.max` tickets waiting for QA |
+| `merge` | `proof.log` from `verdict.py prove` (a throwaway worktree of the commit, never your tree), exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every UI case evidenced by `grid.py` or `film.py` (`--build` naming the commit, newer than the commit) or `not filmed: <why>`; a Smoke case — **unless every ticket uses a `machine_only: true` level** (e.g. `fast`), which requires only machine proof and passes when the diff does not escalate to `levels.diff_needs` |
+| `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), or, with `ota_first`, on the OTA already out (`shipped` before the record, `build.ref` its id); `build.ships` (ota, binary, deploy, none) agreeing with the diff and the runtime fingerprint (fingerprint can be skipped on pure-JS diffs when `fingerprint.skip_js_only: true`), plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language. With team rules: each ticket's check level and checklist, a grid or a clip with `video_reason` per case, clips within `video_max_seconds`, at most `ready_limit.max` tickets waiting for QA. **A single `ready` PASS settles both `merge` and `ready`** — no separate `merge` round needed |
 | move the ticket | the ready PASS plus `verdict.py shipped`: artifact_check on the OTA or binary QA installs, or the user's own words that it is up. No refilm. With `ota_first` the OTA was recorded before the PASS, so the ticket moves at once |
+
+## Tiers (pick the lightest level that matches the diff)
+
+- **Machine-only (`machine_only: true`, `fresh_verifier: false`, e.g. `fast`)**: lint, docs, tests, refactors, or pure-logic changes with no UI impact and no QA handoff. Machine proof only (`verdict.py prove` or CI); no device evidence, no Smoke, no separate verifier. Automatically blocked if the diff touches native, dependency, or `large_paths` files.
+- **Light (`platforms: 1`, `fresh_verifier: false`, e.g. `small`)**: single-screen copy, color, spacing, or icon tweak. Machine proof + 1-platform screenshot grid + design check; one `record --stage ready` pass settles both merge and ready; no separate verifier needed.
+- **Full (`medium`, `reopen`, `large`)**: logic flows, QA handoffs, or native/SDK/auth/payment/storage/push changes. Fresh verifier subagent, all configured platforms, full checklist, and handoff.
 
 Hooks call `verdict.py check <sha> --for merge|resolve [--ticket X]`. A PASS on an earlier commit
 still counts when nothing since touches the files of the fix.
@@ -23,11 +29,9 @@ Commit and push the change. `build.commit` in `qa.json` is that SHA; `build.base
 branch started. `prove` checks that commit out on its own, so an uncommitted fix or test is simply
 not there: commit first.
 
-## 2. One fresh verifier
+## 2. Verifier (fresh for Full tiers; direct for `fresh_verifier: false`)
 
-One subagent, not you. Its brief holds only: the ticket's raw text and attachments, the repo path
-with base and head SHAs, `qa.json` as the writer drafted it (cases with Expected, no results), how to
-run the real system (the project's run or control skill, the device tool), and this contract:
+For levels that require a fresh verifier (default, and always when the diff triggers `diff_needs`), use one subagent — never the writer. Its brief holds only: the ticket's raw text and attachments, the repo path with base and head SHAs, `qa.json` as the writer drafted it (cases with Expected, no results), how to run the real system (the project's run or control skill, the device tool), and this contract:
 
 > Prove or break this change at <head SHA>. Read the ticket yourself and add any case the ticket
 > asks for that `qa.json` misses; never drop or reword a case or its Expected. Run
