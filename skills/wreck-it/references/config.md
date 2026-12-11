@@ -1,0 +1,13 @@
+# Team rules (`~/.config/wreck-it/config.json`)
+
+All optional; without them the skill works as described below with clips only. The gate reads them.
+
+| Key | What it does |
+|---|---|
+| `evidence: "grid"` | A screenshot grid is the default evidence; a clip needs `video_reason` |
+| `video_max_seconds` | The longest recording a clip may hold; `film.py compose` refuses a longer one |
+| `levels` | File (or object) of check levels: `levels.<name>` with `rank`, `label`, `platforms` (`all` or a number), `video` (false: none), `figma` (compare with the design), `checklist` (item keys or `all`); `items` (key: label QA reads); `diff_needs` (the level a native, dependency or `large_paths` diff needs); `by_hand` (items a person checks, e.g. a real phone: `pass:` names a `qa.hand_tests` id) |
+| `ready_limit: {max, cmd}` | At most `max` tickets per project waiting for QA (the project is the id's key prefix, MD-12 -> MD); `cmd <ticket ids>` prints the ids already in Ready for Test and fails on an id it can not place |
+| `ota_first: true` | A fix that ships as an OTA is published first and the evidence is shot on it; `shipped` comes before the ready record |
+| `ota_publish: "auto"` | The agent publishes the OTA without asking (default: ask the user) |
+| `fingerprint: {cmd, cwd, json_path, platforms, install}` | `verdict.py ships --write` runs `cmd` (with `{platform}`) in worktrees of base and head; a changed hash means a binary. The worktrees get the current checkout's deps, so a dependency change is seen only when `install` (e.g. `bun install --frozen-lockfile`) runs in each first. An unchanged hash clears a dependency-only diff for an OTA (with `install`), never a diff with native, plugin or patch files: the fingerprint does not hash every plugin's code (db2d1ce1 patched a pod through a plugin and kept its fingerprint). The result is stored with the commits it was taken on; another base or commit means run it again |

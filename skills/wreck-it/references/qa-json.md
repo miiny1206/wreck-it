@@ -1,0 +1,58 @@
+# qa.json schema
+
+```json
+{
+ "tickets": [{"id": "APP-153", "kind": "bug", "title": "...", "summary": "one or two sentences QA reads first",
+              "fixed": ["..."],
+              "not_fixed": [{"item": "...", "ticket": "APP-170"}], "platform_note": "",
+              "film_reason": "only when more than 3 cases are filmed: why a machine cannot check them",
+              "level": "with levels: small|medium|large|reopen (the team's names)", "level_reason": "",
+              "checklist": {"keyboard": "pass: QA-02", "push": "n/a: no push on this screen"},
+              "figma": "https://figma.com/...node-id=... or none: <why>"}],
+ "headline": "One or two sentences on what is true now.",
+ "platforms": ["ios", "android"],
+ "build": {"version": "6.2.8 (24)", "channel": "local|ota|binary|deploy", "ref": "filled by shipped, or the QA build id",
+           "ships": "ota|binary|deploy|none", "ships_reason": "only when overriding `verdict.py ships`",
+           "fingerprint": {"ios": {"base": "<hash>", "head": "<hash>"}, "commits": "<base>..<head>", "deps_installed": true},
+           "same_as": {"env": "CI env vault, staging", "runtime": "6.2.8", "config": "release", "compare": "optional: SAME"},
+           "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
+           "qa_build": "the build QA installs, filled when it is out: staging 6.2.8 (27), iOS and Android",
+           "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
+ "proof": {"command": "bun run --filter app test -- cart", "cwd": "/path/to/repo/subdir (mapped into the worktree)",
+           "setup": "optional: runs once in the worktree before the tests", "clone": ["optional ignored paths to clone"],
+           "repro": [{"ticket": "APP-153", "test": "file::name", "command": "bun run jest cart.test.ts -t 'keeps owner'",
+                      "files": ["src/cart/cart.test.ts"], "expect": "Expected.*owner",
+                      "fix_files": ["src/cart/useCart.ts"]}],
+           "techniques": [{"name": "model", "target": "...", "runs": 1000, "seed": 42, "result": "pass", "found": ""}],
+           "mutation": {"tool": "stryker", "files": ["..."], "killed": 40, "total": 44, "score": 91,
+                        "survivors_note": "4 equivalent", "survivors_unexplained": 0},
+           "suites": "app 412/412"},
+ "cases": [{"id": "REPRO-01", "ticket": "APP-153", "kind": "Repro", "shows": "...", "qa_text": "the same in screen words, for QA", "expected": "...",
+            "result": "Pass", "grid": "grids/REPRO-01.json",
+            "ios": "clips/REPRO-01-ios.mp4 (a clip, only with video_reason)", "android": "not filmed: shared JS, same code path",
+            "video_reason": "the bug is in the swipe",
+            "note": "", "watch_note": "only what QA must know to read this video right (a relaunch by the driver)",
+            "stills": [{"src": "zoomed frame of evidence too small in the video", "caption": "status bar icon"}],
+            "from_proof": "Edge only: the counterexample that showed the risk",
+            "caller": "Regression only: the other caller of the shared code"},
+           {"id": "M-01", "ticket": "APP-153", "kind": "Machine", "shows": "...", "expected": "...",
+            "covered_by": "the test in proof.command that checks it", "result": "Pass"}],
+ "qa": {"setup": ["Switch the phone to Dutch", {"text": "Open the app once before the push", "ticket": "APP-153"}],
+        "hand_tests": [{"id": "RD-1", "device": "iPhone", "ticket": "APP-153",
+        "steps": "...", "expected": "...", "why": "push delivery needs a real phone"}]},
+ "questions": [{"q": "...", "owner": "a person's name", "audience": "qa|product|dev|customer",
+                "ticket": "APP-153", "answer": ""}],
+ "side_defects": [{"what": "...", "ticket": "APP-171", "for": "APP-153", "pre_existing": false}],
+ "dependencies": [{"ticket": "APP-52", "status": "Need Info", "note": "..."}],
+ "risks": [{"risk": "...", "what": "..."}],
+ "release_blockers": [{"item": "publish package x", "why": "CI of every brand fails without it"}],
+ "regression_summary": "No regression found. ...",
+ "regression": [{"code": "shared code changed", "effect": "effect on other callers or brands"}],
+ "reviews": [{"reviewer": "QA lead", "verdict": "Pass with conditions", "points": "where each point stands now"}],
+ "bugs_found": [{"id": "B1", "bug": "...", "severity": "High", "status": "Fixed"}],
+ "writer": "<writer session or agent id>"
+}
+```
+
+Empty lists are fine and say "I looked". Missing keys fail the gate. `verdict.py status` prints the
+next steps in this order before what is missing; after a context compaction, follow that list.

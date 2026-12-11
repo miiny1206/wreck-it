@@ -29,6 +29,8 @@ explain themselves, and turns every question QA used to ask into a check.
 - **verify-gate**: the fresh verifier's contract and `verdict.py` (`prove`, `status`, `record`, `check`,
   `waive`). Hooks call `verdict.py check <sha> --for merge|resolve --ticket X`.
 - **decision-log**: a reviewable trail for long or unattended runs.
+- **deslop**: removes AI code slop from a branch's diff before a commit or a handoff. Adapted from Cursor's
+  `cursor-team-kit` (MIT).
 
 ## Setup
 
@@ -42,7 +44,7 @@ Symlink `skills/*` into `~/.claude/skills/`. Team details live outside the skill
 - `smoke-<app>.md`: the app's smoke journey.
 - `config.json`: language, platforms and `kit_url` (the html-kit base URL the report page and the grid pages load), plus the
   optional team rules (grid evidence, video length, check levels, Ready for Test limit, OTA first,
-  fingerprint), listed in `skills/wreck-it/SKILL.md`.
+  fingerprint), listed in `skills/wreck-it/references/config.md`.
 
 Needs Python 3.10+, `uv` (for `film.py`'s Pillow), `ffmpeg`, and `mitmproxy` for request capture.
 
