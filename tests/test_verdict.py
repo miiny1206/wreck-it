@@ -1116,7 +1116,8 @@ class GridScript(unittest.TestCase):
         self.g = os.path.join(self.d, "grids")
 
     def g_run(self, *a):
-        return subprocess.run([sys.executable, GRID, *a], capture_output=True, text=True)
+        env = {**os.environ, "WRECKIT_KIT_URL": "https://kit.example/v2"}
+        return subprocess.run([sys.executable, GRID, *a], capture_output=True, text=True, env=env)
 
     def add(self, row, device, plat, *extra):
         r = self.g_run("add", self.g, "C1", "--row", row, "--device", device, "--platform", plat, "--shot", self.shot, *extra)
@@ -1140,7 +1141,8 @@ class GridScript(unittest.TestCase):
         self.assertEqual(rec["rows"], ["NL", "BE"])
         self.assertEqual(rec["sha256"], hashlib.sha256(open(os.path.join(self.g, "C1.html"), "rb").read()).hexdigest())
         self.assertEqual(page.count("data:image/"), 6, "the screenshots are inside the page")
-        self.assertLess(page.index(">Figma<"), page.index(">Pixel 360dp<"), "the design sits first, beside the screens")
+        self.assertLess(page.index('heading="Figma"'), page.index('heading="Pixel 360dp"'), "the design sits first, beside the screens")
+        self.assertIn('href="https://kit.example/v2/kit.css"', page, "the page is drawn with html-kit")
         self.assertIn("price on one line", page)
 
     def test_failing_shot_cannot_compose_as_pass(self):

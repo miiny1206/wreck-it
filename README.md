@@ -40,7 +40,7 @@ Symlink `skills/*` into `~/.claude/skills/`. Team details live outside the skill
   open in a new tab with `"comment_clips": "link"` in `config.json`).
 - `stub-hosts`: a regex of third-party hosts answered locally while filming.
 - `smoke-<app>.md`: the app's smoke journey.
-- `config.json`: language, platforms and `kit_url` (the html-kit base URL the report page loads), plus the
+- `config.json`: language, platforms and `kit_url` (the html-kit base URL the report page and the grid pages load), plus the
   optional team rules (grid evidence, video length, check levels, Ready for Test limit, OTA first,
   fingerprint), listed in `skills/wreck-it/SKILL.md`.
 

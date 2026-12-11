@@ -20,7 +20,8 @@ compose writes <grids-dir>/<CASE-ID>.html (one file, the screenshots inside it, 
 <grids-dir>/<CASE-ID>.json, the record verdict.py reads: the page's sha256, the build, the result, the
 platforms the shots cover, when the first shot was taken (a copy sits inside the page). Point the case's `grid` at the .json. Exit 1 when the result is not a Pass; a
 shot added with --fail and --result Pass stops the compose, so a failing screen can not ship as a pass.
-Needs ffmpeg to shrink the screenshots (without it they go in at full size).
+The page is drawn with html-kit v2, the same kit_url report.py uses (~/.config/wreck-it/config.json or
+$WRECKIT_KIT_URL). Needs ffmpeg to shrink the screenshots (without it they go in at full size).
 """
 import argparse
 import base64
@@ -79,38 +80,23 @@ def shrink(src, tmp):
     return src, {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
 
 
-CSS = """
-:root{color-scheme:light dark;--bg:#fff;--fg:#14161a;--dim:#6b7280;--line:#e5e7eb;--ok:#15803d;--bad:#b91c1c}
-@media (prefers-color-scheme:dark){:root{--bg:#111318;--fg:#e6e8ec;--dim:#9aa1ad;--line:#2a2f38;--ok:#4ade80;--bad:#f87171}}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,system-ui,sans-serif}
-header{padding:20px 24px;border-bottom:1px solid var(--line)}
-h1{font-size:20px;margin:0 0 6px}
-.meta{color:var(--dim);font-size:13px}
-.res{display:inline-block;padding:1px 10px;border-radius:99px;font-weight:600;font-size:13px;color:#fff}
-.res.ok{background:var(--ok)}.res.bad{background:var(--bad)}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:12px 0 0}
-dt{color:var(--dim)}dd{margin:0}
-.wrap{overflow-x:auto;padding:16px 24px}
-table{border-collapse:collapse}
-th,td{border:1px solid var(--line);padding:8px;vertical-align:top;text-align:left}
-thead th{position:sticky;top:0;background:var(--bg);font-size:13px}
-th.row{min-width:150px;max-width:220px;font-weight:600}
-td{width:240px}
-figure{margin:0}
-img{width:220px;height:auto;display:block;border-radius:6px;cursor:zoom-in;border:3px solid transparent}
-figure.fail img{border-color:var(--bad)}
-figcaption{font-size:12px;color:var(--dim);margin-top:4px}
-figure.fail figcaption{color:var(--bad);font-weight:600}
-dialog{padding:0;border:0;background:transparent;max-width:96vw;max-height:96vh}
-dialog img{width:auto;max-width:96vw;max-height:94vh;cursor:zoom-out}
-dialog::backdrop{background:rgba(0,0,0,.8)}
-"""
+def kit_url():
+    """html-kit v2 base URL, the same one report.py uses: $WRECKIT_KIT_URL, else "kit_url" in
+    ~/.config/wreck-it/config.json."""
+    url = os.environ.get("WRECKIT_KIT_URL")
+    if not url:
+        try:
+            url = json.load(open(os.path.expanduser("~/.config/wreck-it/config.json"))).get("kit_url")
+        except Exception:
+            url = None
+    if not url:
+        sys.exit("set kit_url in ~/.config/wreck-it/config.json (or $WRECKIT_KIT_URL): the html-kit v2 base URL")
+    return url.rstrip("/")
 
-JS = """
-const d=document.querySelector('dialog'),big=d.querySelector('img');
-document.querySelectorAll('td img').forEach(i=>i.onclick=()=>{big.src=i.src;d.showModal()});
-d.onclick=()=>d.close();
-"""
+
+def tone(result):
+    r = str(result).lower()
+    return "success" if r == "pass" else "warning" if r.startswith("pass") else "danger"
 
 
 def compose(a):
@@ -131,30 +117,34 @@ def compose(a):
     cols = list(dict.fromkeys(s["device"] for s in sorted(shots, key=lambda s: s["platform"] != "design")))
     plat_of = {s["device"]: s["platform"] for s in shots}
     row_res = dict(x.split("=", 1) for x in a.row_result)
+    ndev = len([c for c in cols if plat_of[c] != "design"])
     tmp = tempfile.mkdtemp(prefix="grid-")
     try:
         body = []
         for r in rows:
-            cells = []
+            cards = []
             for c in cols:
                 mine = [s for s in shots if s["row"] == r and s["device"] == c]
-                if not mine:
-                    cells.append("<td></td>")
-                    continue
                 figs = []
                 for s in mine:
                     f, mime = shrink(os.path.join(a.dir, s["file"]), tmp)
                     data = base64.b64encode(open(f, "rb").read()).decode()
-                    cap = E(s["note"]) if s["note"] else ""
-                    figs.append(f'<figure class="{"" if s["ok"] else "fail"}"><img alt="{E(r)}, {E(c)}" '
-                                f'src="data:{mime};base64,{data}"><figcaption>{cap}</figcaption></figure>')
-                cells.append("<td>" + "".join(figs) + "</td>")
+                    figs.append(f'<x-image frame alt="{E(r)}, {E(c)}" src="data:{mime};base64,{data}"></x-image>')
+                    if not s["ok"]:
+                        figs.append(f'<x-chip tone="danger">Misses Expected</x-chip>')
+                    if s["note"]:
+                        look = 'tone="danger"' if not s["ok"] else 'color="muted"'
+                        figs.append(f'<x-text {look} size="sm">{E(s["note"])}</x-text>')
+                if not figs:
+                    continue  # a state this device was not shot in: no empty card
+                inner_ = "".join(figs)
+                cards.append(f'<x-card heading="{E(c)}" description="{E(plat_of[c])}"><x-stack gap="sm">{inner_}</x-stack></x-card>')
             rr = row_res.get(r, "")
-            tag = f'<br><span class="res {"ok" if rr.lower().startswith("pass") else "bad"}">{E(rr)}</span>' if rr else ""
-            body.append(f'<tr><th class="row" scope="row">{E(r)}{tag}</th>{"".join(cells)}</tr>')
+            chip_ = f'<x-chip slot="title-end" tone="{tone(rr)}">{E(rr)}</x-chip>' if rr else ""
+            body.append(f'<x-section heading="{E(r)}">{chip_}'
+                        f'<x-grid columns="6" min="sm">{"".join(cards)}</x-grid></x-section>')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    head = "".join(f'<th scope="col">{E(c)}<br><span class="meta">{E(plat_of[c])}</span></th>' for c in cols)
     ok = a.result.lower().startswith("pass")
     app = [s for s in shots if s["platform"] != "design"]
     # the record also goes inside the page, so verdict.py sees an edit to either; first_shot lets it refuse
@@ -166,16 +156,18 @@ def compose(a):
            "shots": len(app), "first_shot": min((s["at"] for s in app), default=None), "failed": len(failed)}
     inner = json.dumps(rec).replace("</", "<\\/")
     title = f"{a.case}: {a.shows}"
+    KIT = kit_url()
+    note = f"<p><strong>Note:</strong> {E(a.note)}</p>" if a.note else ""
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{E(title)}</title><style>{CSS}</style></head><body>
-<header><h1>{E(title)} <span class="res {"ok" if ok else "bad"}">{E(a.result)}</span></h1>
-<dl><dt>Expected</dt><dd>{E(a.expected)}</dd><dt>Build</dt><dd>{E(a.build)}</dd>
-<dt>Screens</dt><dd>{len(rows)} state(s) &times; {len([c for c in cols if plat_of[c] != "design"])} device(s), {len(shots)} screenshot(s)</dd>
-{f"<dt>Note</dt><dd>{E(a.note)}</dd>" if a.note else ""}</dl>
-<p class="meta">Click a screenshot to see it full size.</p></header>
-<div class="wrap"><table><thead><tr><th>State</th>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>
-<dialog><img alt=""></dialog><script>{JS}</script>
+<title>{E(title)}</title>
+<link rel="stylesheet" href="{KIT}/kit.css"><script src="{KIT}/kit.js" defer></script>
+</head><body><x-page width="wide" heading="{E(title)}" description="Build {E(a.build)}">
+<x-chip slot="title-end" tone="{tone(a.result)}" variant="solid">{E(a.result)}</x-chip>
+<x-section heading="Expected" description="{len(rows)} state(s) &times; {ndev} device(s), {len(shots)} screenshot(s). Click a screenshot to see it full size.">
+<p>{E(a.expected)}</p>{note}</x-section>
+{"".join(body)}
+</x-page>
 <script type="application/json" id="grid-record">{inner}</script></body></html>
 """
     out = os.path.join(a.dir, a.case + ".html")
