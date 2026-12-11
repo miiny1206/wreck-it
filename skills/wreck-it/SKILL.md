@@ -11,7 +11,7 @@ A ticket is done when three things exist, all in one file, `qa.json`:
 
 1. **Proof.** Machine tests that would fail without the change, run by a fresh verifier at the commit.
 2. **Evidence.** At most 10 cases per platform, shown on the build QA gets. Each case is a screenshot grid
-   (`grid.py`: one row per state, one column per device) or a clip (`film.py`). With `"evidence": "grid"` in
+   (`grid.py`: one table, a column per state, a row per device) or a clip (`film.py`). With `"evidence": "grid"` in
    the team config, the grid is the default and a clip needs `video_reason`: the bug lives in an interaction
    (scroll, swipe, animation, keyboard, a multi-step flow).
 3. **Handoff.** Everything QA would otherwise ask: scope, build, platforms, side defects, open
@@ -182,9 +182,9 @@ delivery.
 mitmdump -p 8080 -s $S/wire_log.py --set wire_out=$DIR/wire.jsonl --set wire_stub="$(cat ~/.config/wreck-it/stub-hosts)"
 ```
 
-**Grid** (the default with `evidence: grid`). One row per state the ticket names (market, language, guest or
-signed in), one column per device of the team's fixed set; a design column (`--platform design`) puts the
-Figma node beside the screens. The page holds the screenshots, so it uploads as one file.
+**Grid** (the default with `evidence: grid`). One table: a column per state the ticket names (market, language, guest or
+signed in), a row per device of the team's fixed set; a design row (`--platform design`) puts the
+Figma node above the screens. The page holds the screenshots, so it uploads as one file.
 
 ```bash
 python3 $S/grid.py add $DIR/grids REPRO-01 --row "NL, guest" --device "Pixel 360dp" --platform android --shot s1.png

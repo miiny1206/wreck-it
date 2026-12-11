@@ -1141,7 +1141,8 @@ class GridScript(unittest.TestCase):
         self.assertEqual(rec["rows"], ["NL", "BE"])
         self.assertEqual(rec["sha256"], hashlib.sha256(open(os.path.join(self.g, "C1.html"), "rb").read()).hexdigest())
         self.assertEqual(page.count("data:image/"), 6, "the screenshots are inside the page")
-        self.assertLess(page.index('heading="Figma"'), page.index('heading="Pixel 360dp"'), "the design sits first, beside the screens")
+        self.assertLess(page.index(">Figma<"), page.index(">Pixel 360dp<"), "the design sits first, beside the screens")
+        self.assertEqual(page.count("<x-table>"), 1, "every screen of the case in one table")
         self.assertIn('href="https://kit.example/v2/kit.css"', page, "the page is drawn with html-kit")
         self.assertIn("price on one line", page)
 

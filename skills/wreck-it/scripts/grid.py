@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Screenshot grid: the evidence for a case when nothing in it is an interaction. One row per state (market,
-language, guest or signed in), one column per device, one page QA reads in a minute instead of a video per
+"""Screenshot grid: the evidence for a case when nothing in it is an interaction. One table: a column per state
+(market, language, guest or signed in), a row per device, one page QA reads in a minute instead of a video per
 state. A video is for a bug that lives in an interaction (film.py); everything else is a grid.
 
 While shooting (the verifier takes each screenshot with the device tool, then adds it):
   grid.py add <grids-dir> <CASE-ID> --row "NL, guest" --device "Pixel 360dp" --platform android --shot s.png \
       [--note "price wraps to 2 lines"] [--fail]
   grid.py add <grids-dir> <CASE-ID> --row "NL, guest" --device Figma --platform design --shot node.png
-      (a design column: the Figma node or the web page the ticket names, placed beside the app)
+      (a design row: the Figma node or the web page the ticket names, placed above the app)
 
 A new build (another commit or OTA) starts over: `grid.py reset <grids-dir> <CASE-ID>`; verdict.py refuses
 a grid that holds a screenshot taken before the commit.
@@ -113,36 +113,38 @@ def compose(a):
         sys.exit("failing shot(s) but --result says Pass: " + "; ".join(f"{s['row']} / {s['device']}: {s['note']}"
                                                                          for s in failed))
     rows = list(dict.fromkeys(s["row"] for s in shots))
-    # design columns first, so the design sits beside the screens it is compared with
+    # design rows first, so the design sits above the screens it is compared with
     cols = list(dict.fromkeys(s["device"] for s in sorted(shots, key=lambda s: s["platform"] != "design")))
     plat_of = {s["device"]: s["platform"] for s in shots}
     row_res = dict(x.split("=", 1) for x in a.row_result)
     ndev = len([c for c in cols if plat_of[c] != "design"])
+    # one table: a row per device, a column per state, so the whole case fits on one screen
     tmp = tempfile.mkdtemp(prefix="grid-")
     try:
-        body = []
+        heads = ['<x-table-header listSlot="primary">Device</x-table-header>']
         for r in rows:
-            cards = []
-            for c in cols:
-                mine = [s for s in shots if s["row"] == r and s["device"] == c]
+            rr = row_res.get(r, "")
+            chip_ = f' <x-chip size="sm" tone="{tone(rr)}">{E(rr)}</x-chip>' if rr else ""
+            heads.append(f"<x-table-header>{E(r)}{chip_}</x-table-header>")
+        body = []
+        for c in cols:
+            cells = [f'<x-table-cell><x-text type="strong">{E(c)}</x-text><br>'
+                     f'<x-text color="muted" size="sm">{E(plat_of[c])}</x-text></x-table-cell>']
+            for r in rows:
                 figs = []
-                for s in mine:
+                for s in [s for s in shots if s["row"] == r and s["device"] == c]:
                     f, mime = shrink(os.path.join(a.dir, s["file"]), tmp)
                     data = base64.b64encode(open(f, "rb").read()).decode()
-                    figs.append(f'<x-image frame alt="{E(r)}, {E(c)}" src="data:{mime};base64,{data}"></x-image>')
+                    figs.append(f'<div class="shot"><x-image frame alt="{E(r)}, {E(c)}" src="data:{mime};base64,{data}"></x-image></div>')
                     if not s["ok"]:
-                        figs.append(f'<x-chip tone="danger">Misses Expected</x-chip>')
+                        figs.append('<x-chip size="sm" tone="danger">Misses Expected</x-chip>')
                     if s["note"]:
                         look = 'tone="danger"' if not s["ok"] else 'color="muted"'
                         figs.append(f'<x-text {look} size="sm">{E(s["note"])}</x-text>')
-                if not figs:
-                    continue  # a state this device was not shot in: no empty card
-                inner_ = "".join(figs)
-                cards.append(f'<x-card heading="{E(c)}" description="{E(plat_of[c])}"><x-stack gap="sm">{inner_}</x-stack></x-card>')
-            rr = row_res.get(r, "")
-            chip_ = f'<x-chip slot="title-end" tone="{tone(rr)}">{E(rr)}</x-chip>' if rr else ""
-            body.append(f'<x-section heading="{E(r)}">{chip_}'
-                        f'<x-grid columns="6" min="sm">{"".join(cards)}</x-grid></x-section>')
+                cells.append("<x-table-cell>" + ("".join(figs) or '<x-text color="muted">—</x-text>') + "</x-table-cell>")
+            body.append("<x-table-row>" + "".join(cells) + "</x-table-row>")
+        table_ = (f'<x-table><x-table-header-row>{"".join(heads)}</x-table-header-row>'
+                  f'<x-table-body>{"".join(body)}</x-table-body></x-table>')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     ok = a.result.lower().startswith("pass")
@@ -162,11 +164,12 @@ def compose(a):
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{E(title)}</title>
 <link rel="stylesheet" href="{KIT}/kit.css"><script src="{KIT}/kit.js" defer></script>
+<style>.shot{{width:160px}}</style>
 </head><body><x-page width="wide" heading="{E(title)}" description="Build {E(a.build)}">
 <x-chip slot="title-end" tone="{tone(a.result)}" variant="solid">{E(a.result)}</x-chip>
 <x-section heading="Expected" description="{len(rows)} state(s) &times; {ndev} device(s), {len(shots)} screenshot(s). Click a screenshot to see it full size.">
 <p>{E(a.expected)}</p>{note}</x-section>
-{"".join(body)}
+<x-section heading="Screens">{table_}</x-section>
 </x-page>
 <script type="application/json" id="grid-record">{inner}</script></body></html>
 """
