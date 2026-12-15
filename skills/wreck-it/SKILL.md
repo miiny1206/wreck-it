@@ -59,17 +59,23 @@ Pick one technique by the shape of the change. A machine picks the inputs or tes
 | The change is about | Technique | Oracle |
 |---|---|---|
 | State over a sequence (cart, auth, session, queue, retries) | model: random action sequences with faults | invariants after every step |
+| Two async things racing (stale response, parallel token refresh, timer during a transition) | simulation: a scheduler and a fake clock pick the order | invariants under every order |
 | A rule over a value (price, format, parse, sort) | property | the rule, never the code's own formula |
 | Input from outside (URL, deep link, payload, file) | fuzz | no crash, a defined fallback |
 | The same answer under a change (language, currency, order) | metamorphic | relation between two runs |
 | Large output (HTML, payload, layout) | golden against an independent source | approved baseline |
 | Someone else's API | contract on a recorded response | the recording |
+| A rewrite, migration, or the same calculation in two places | differential: the same generated inputs through both | the other implementation (`against`) |
+| A route, handler or permission check of a multi-user or multi-tenant API | authz: every route from the router × every actor | denied cells get 401/403/404 with no payload |
 | Any logic change | mutation on the changed files | a mutant must fail a test |
 | Copy or layout only | none, say so in `techniques_none` | |
 
 - A bug gets a **repro test** that fails on base and passes on the fix. Put it in `proof.repro` with
   `command`, `files` and `expect` (a regex the base failure prints). Nobody types the base result: the gate
   reads `proof.log`.
+- No fixed waits in proof tests (`sleep`, `waitForTimeout`, a `setTimeout` promise): time goes through a fake
+  clock or a scheduler. The gate reads the files named in repro and technique `files` at the commit and
+  names the line; keep shared wait helpers out of them too.
 - Property and model tests record run count and seed. A shrunk counterexample becomes an Edge case and a
   fixed example test.
 - Every mutation survivor is killed by a new test or explained.

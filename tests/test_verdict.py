@@ -483,6 +483,150 @@ class Checks(Gate):
         self.assert_issue(self.record("merge"), "bug without a Repro case")
 
 
+class ProofRules(Gate):
+    """Proof shapes the gate once took on trust: a repro that waits a fixed time instead of driving the clock, a
+    differential with nothing named to differ from, an authz matrix with one actor, a route change with no authz
+    matrix at all."""
+
+    def proven(self, test=GOOD_TEST, **over):
+        self.std_repo(test)
+        self.qa(**over)
+        self.assertEqual(self.prove().returncode, 0, self.log())
+
+    def status(self):
+        return self.run_v("status", self.qa_path, "--stage", "merge")
+
+    def assert_ok(self, r, needle):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(needle, r.stdout + r.stderr)
+
+    def tech(self, **x):
+        q = json.load(open(self.qa_path))
+        q["proof"]["techniques"].append({"result": "pass", "tickets": ["APP-1"], **x})
+        json.dump(q, open(self.qa_path, "w"))
+
+    def test_fixed_sleep_in_repro_is_rejected_until_a_reason_is_given(self):
+        self.proven(test="import time\ntime.sleep(0.01)\n" + GOOD_TEST)
+        self.assert_issue(self.status(), "test_bug.py:2 waits a fixed time")
+        q = json.load(open(self.qa_path))
+        q["proof"]["sleep_allowed"] = {"test_bug.py": "waits for a real external process to flush"}
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_ok(self.status(), "waits a fixed time")
+
+    def test_fake_timers_and_schedulers_are_not_sleeps(self):
+        code = ("FAKE = 'jest.useFakeTimers(); setTimeout(cb, 100); jest.advanceTimersByTime(100); fc.scheduler()'\n"
+                "SLEEP_MS = 5  # a constant named sleep is not a call\n"
+                "YIELD = 'await asyncio.sleep(0)'\n"
+                "# never time.sleep(1) here: a comment is not a call\n")
+        self.proven(test=code + GOOD_TEST)
+        self.assert_ok(self.status(), "waits a fixed time")
+
+    def test_promise_timeout_and_wait_for_timeout_are_sleeps(self):
+        for line in ("await new Promise(r => setTimeout(r, 500))", "await new Promise((resolve) => { setTimeout(resolve, 1)",
+                     "await page.waitForTimeout(300)", "cy.wait(1000)", "time.Sleep(10 * time.Millisecond)",
+                     "await new Promise<void>(r => setTimeout(r, 10))", "new Promise(function (r) { setTimeout(r, 5)",
+                     "await setTimeout(50)", "<-time.After(time.Second)",
+                     "await new Promise((resolve, reject) => setTimeout(resolve, ms))"):
+            with self.subTest(line=line):
+                self.tmp = tempfile.mkdtemp(prefix="vt-")
+                self.addCleanup(shutil.rmtree, self.tmp, True)
+                os.makedirs(os.path.join(self.tmp, "prove"))
+                self.env["WRECKIT_PROVE_DIR"] = os.path.join(self.tmp, "prove")
+                self.proven(test=f"X = {line!r}\n" + GOOD_TEST)
+                self.assert_issue(self.status(), "test_bug.py:1 waits a fixed time")
+
+    def test_differential_needs_runs_and_what_it_differs_from(self):
+        self.proven()
+        self.tech(name="differential", runs=2000)
+        self.assert_issue(self.status(), "differential test without 'against'")
+        q = json.load(open(self.qa_path))
+        q["proof"]["techniques"][-1]["against"] = "build.base pricing module"
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_ok(self.status(), "differential")
+
+    def test_authz_matrix_needs_two_actors_routes_from_router_and_denied_cells(self):
+        self.proven()
+        self.tech(name="authz", roles=["admin"])
+        r = self.status()
+        for needle in ("at least two actors", "needs 'routes'", "needs 'denied'", "needs 'routes_from'"):
+            self.assert_issue(r, needle)
+        q = json.load(open(self.qa_path))
+        q["proof"]["techniques"][-1].update(roles=["anon", "tenantA"], routes=True, denied=1.5, routes_from="router")
+        json.dump(q, open(self.qa_path, "w"))
+        r = self.status()
+        for needle in ("needs 'routes'", "needs 'denied'"):
+            self.assert_issue(r, needle)
+        q = json.load(open(self.qa_path))
+        q["proof"]["techniques"][-1].update(roles=["anon", "tenantA", "tenantB"], routes=12, denied=24,
+                                            routes_from="router.stack at the commit")
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_ok(self.status(), "authz")
+
+    def test_route_change_needs_an_authz_matrix_when_authz_paths_is_set(self):
+        d = os.path.join(self.home, ".config", "wreck-it")
+        os.makedirs(d)
+        json.dump({"authz_paths": r"(^|/)calc\.py$"}, open(os.path.join(d, "config.json"), "w"))
+        self.proven()
+        self.assert_issue(self.status(), "config authz_paths")
+        self.tech(name="authz", tickets=[])
+        self.assert_issue(self.status(), "config authz_paths")
+        q = json.load(open(self.qa_path))
+        q["proof"]["techniques"][-1].update(tickets=["APP-1"], roles=["anon", "tenantA"], routes=3, denied=4,
+                                            routes_from="router")
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_ok(self.status(), "authz_paths")
+        q["proof"]["techniques"].pop()
+        json.dump(q, open(self.qa_path, "w"))
+        q = json.load(open(self.qa_path))
+        q["proof"]["authz_none"] = "the change renames a local variable in a pure helper; no route or check moved"
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_ok(self.status(), "authz_paths")
+        json.dump({"authz_paths": r"(^|/)routes/"}, open(os.path.join(d, "config.json"), "w"))
+        q["proof"].pop("authz_none")
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_ok(self.status(), "authz_paths")
+        json.dump({"authz_paths": "(unclosed"}, open(os.path.join(d, "config.json"), "w"))
+        self.assert_issue(self.status(), "authz_paths is not a valid regex")
+
+    def test_proof_files_the_gate_can_not_read_are_named(self):
+        self.proven()
+        q = json.load(open(self.qa_path))
+        q["proof"]["techniques"][0]["files"] = ["test_typo.py"]
+        q["proof"]["cwd"] = ""
+        json.dump(q, open(self.qa_path, "w"))
+        self.assert_issue(self.status(), "proof file test_typo.py is not in build.commit")
+        q["proof"]["techniques"][0]["files"] = "test_bug.py"
+        q["proof"]["sleep_allowed"] = ["test_bug.py"]
+        json.dump(q, open(self.qa_path, "w"))
+        r = self.status()
+        self.assert_issue(r, "must be a list of paths")
+        self.assert_issue(r, "sleep_allowed must map")
+
+    def test_only_a_go_file_importing_synctest_may_sleep(self):
+        self.proven(test="# mentions testing/synctest only in a comment\nimport time\ntime.sleep(1)\n" + GOOD_TEST)
+        self.assert_issue(self.status(), "test_bug.py:3 waits a fixed time")
+        go = 'package p\n\nimport (\n\t"testing"\n\t"testing/synctest"\n)\n\nfunc T() { time.Sleep(time.Hour) }\n'
+        write(self.repo, {"bubble_test.go": go})
+        self.git("add", "-A")
+        self.git("commit", "-qm", "go test")
+        q = json.load(open(self.qa_path))
+        q["build"]["commit"] = self.git("rev-parse", "HEAD")
+        q["proof"]["sleep_allowed"] = {"test_bug.py": "checked above"}
+        q["proof"]["techniques"][0]["files"] = ["bubble_test.go"]
+        json.dump(q, open(self.qa_path, "w"))
+        self.assertNotIn("waits a fixed time", self.status().stdout)
+
+    def test_odd_technique_tickets_do_not_crash_the_gate(self):
+        d = os.path.join(self.home, ".config", "wreck-it")
+        os.makedirs(d)
+        json.dump({"authz_paths": r"calc\.py$"}, open(os.path.join(d, "config.json"), "w"))
+        self.proven()
+        self.tech(name="authz", tickets=[["APP-1"]], roles=["a", "b"], routes=1, denied=1, routes_from="router")
+        r = self.status()
+        self.assertNotIn("Traceback", r.stderr)
+        self.assert_issue(r, "config authz_paths")
+
+
 class Ships(Gate):
     PKG = '{"dependencies": {"react-native": "1", "expo": "1", "expo-updates": "1"}}'
 

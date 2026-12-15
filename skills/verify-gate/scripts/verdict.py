@@ -38,7 +38,16 @@ import time
 DIR = os.path.expanduser(os.environ.get("WRECKIT_VERDICTS", "~/.claude/verdicts"))
 TICKET = re.compile(r"^#?[A-Za-z][A-Za-z0-9]*-\d+$|^#?\d+$")
 TECHNIQUES = {"example", "property", "model", "fuzz", "metamorphic", "golden", "contract", "simulation",
-              "mutation", "chaos", "shadow", "differential", "load"}
+              "mutation", "chaos", "shadow", "differential", "load", "authz"}
+# A fixed wait in a proof test: it hides races on a fast machine and flakes on a slow one. Time goes through a
+# fake clock or a scheduler (fc.scheduler, jest fake timers, testing/synctest) instead. sleep(0) only yields.
+SLEEP = re.compile(r"\b[sS]leep\s*\((?!\s*0\s*\))|\bwaitForTimeout\s*\(|\bcy\.wait\s*\(\s*\d|\.pause\s*\(\s*\d"
+                   r"|new\s+Promise\s*(<[^>]*>)?\s*\(\s*(function\s*)?(\(\s*[\w\s,]*\)|\w+)\s*(=>)?\s*\{?\s*setTimeout\s*\("
+                   r"|\bawait\s+setTimeout\s*\(|<-\s*time\.After\s*\(")
+HASH_COMMENT = (".py", ".rb", ".sh", ".bash", ".yml", ".yaml")
+SYNCTEST = re.compile(r'^\s*(import\s+)?(\w+\s+)?"testing/synctest"', re.M)
+AUTHZ_COUNTS = {"routes": "the number of routes in the matrix",
+                "denied": "the number of forbidden cells asserted as 401/403/404 with no payload"}
 PASSES = ("pass", "pass, known risk", "pass after a fix")
 VI = re.compile(r"[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹĂÂĐÊÔƠƯ]")
 NOT_FILMED = re.compile(r"^not filmed\s*[:(—-]\s*\S", re.I)
@@ -233,18 +242,129 @@ def check_proof(qa, out):
                                f"it must fail on base and pass on head")
         techs = [x for x in pr.get("techniques", []) if t["id"] in x.get("tickets", [t["id"]])]
         if not techs and not (pr.get("techniques_none") or {}).get(t["id"]):
-            out.append(f"{t['id']}: no machine technique recorded (property/model/fuzz/metamorphic/golden/"
-                       f"contract/simulation/mutation), and no proof.techniques_none reason")
+            out.append(f"{t['id']}: no machine technique recorded ({'/'.join(sorted(TECHNIQUES - {'example'}))}), "
+                       f"and no proof.techniques_none reason")
         for x in techs:
             if x.get("name") not in TECHNIQUES:
                 out.append(f"proof technique '{x.get('name')}' is not one of {sorted(TECHNIQUES)}")
-            if x.get("name") in ("property", "model", "fuzz", "simulation") and not x.get("runs"):
+            if x.get("name") in ("property", "model", "fuzz", "simulation", "differential") and not x.get("runs"):
                 out.append(f"{t['id']}: {x.get('name')} test without a run count (runs)")
+            if x.get("name") == "differential" and not x.get("against"):
+                out.append(f"{t['id']}: differential test without 'against' (the other implementation: base commit, "
+                           f"old service, server-side calculation)")
+            if x.get("name") == "authz":
+                out.extend(authz_issues(t["id"], x))
             if not str(x.get("result", "")).lower().startswith(("pass", "fixed")):
                 out.append(f"{t['id']}: {x.get('name')} result is '{x.get('result')}'")
     mu = pr.get("mutation")
     if mu and mu.get("survivors_unexplained"):
         out.append(f"mutation: {mu['survivors_unexplained']} survivors neither killed nor explained")
+    check_sleeps(qa, out)
+    check_authz_needed(qa, out)
+
+
+def authz_issues(tid, x):
+    """An authz matrix is roles x routes with denied cells asserted on the server's answer. Routes come from the
+    router (every registered route), not from the API docs: an undocumented route is where the hole is."""
+    out = []
+    roles = x.get("roles") or []
+    if not isinstance(roles, list) or len(roles) < 2:
+        out.append(f"{tid}: authz needs 'roles': at least two actors (e.g. anon, user of tenant A, user of tenant B)")
+    for k, what in AUTHZ_COUNTS.items():
+        if type(x.get(k)) is not int or x[k] < 1:
+            out.append(f"{tid}: authz needs '{k}': {what}")
+    if not str(x.get("routes_from", "")).strip():
+        out.append(f"{tid}: authz needs 'routes_from': where the routes were enumerated (the router, not the docs)")
+    return out
+
+
+def authz_counts(qa, x):
+    """An authz technique that clears authz_paths: complete, passing, and for a ticket of this run."""
+    ids = {t.get("id") for t in qa.get("tickets", [])}
+    tickets = x.get("tickets", list(ids))
+    return (x.get("name") == "authz" and isinstance(tickets, list)
+            and bool({t for t in tickets if isinstance(t, str)} & ids)
+            and not authz_issues("", x) and str(x.get("result", "")).lower().startswith("pass"))
+
+
+def proof_files(qa):
+    """Test files the proof names: repro files plus any technique's files. Returns (files, shape issues)."""
+    pr = qa.get("proof") or {}
+    files, bad = [], []
+    for x in (pr.get("repro") or []) + (pr.get("techniques") or []):
+        fs = x.get("files") or []
+        if not isinstance(fs, list) or not all(isinstance(f, str) for f in fs):
+            bad.append(f"proof: 'files' of {x.get('test') or x.get('name')} must be a list of paths")
+            continue
+        files += fs
+    return list(dict.fromkeys(files)), bad
+
+
+def check_sleeps(qa, out):
+    """Read every proof test file at build.commit and reject a fixed wait. A Go file in a synctest bubble is
+    skipped: there time.Sleep moves the fake clock."""
+    pr = qa.get("proof") or {}
+    sha = (qa.get("build") or {}).get("commit")
+    allowed = pr.get("sleep_allowed") or {}
+    if not isinstance(allowed, dict):
+        out.append("proof.sleep_allowed must map a test file to why it may wait a fixed time")
+        allowed = {}
+    files, bad = proof_files(qa)
+    out.extend(bad)
+    if not (sha and files):
+        return
+    cwd = os.path.realpath(pr.get("cwd") or os.getcwd())
+    try:
+        top = git("rev-parse", "--show-toplevel", cwd=cwd)
+    except (Exception, SystemExit):
+        out.append(f"proof test files can not be read: {cwd} is not inside a git checkout (proof.cwd)")
+        return
+    for f in files:
+        if str(allowed.get(f, "")).strip():
+            continue
+        # like prove: a file is named from proof.cwd or from the repo root
+        for path in dict.fromkeys((os.path.relpath(os.path.join(cwd, f), top), os.path.normpath(f))):
+            r = subprocess.run(["git", "show", f"{sha}:{path}"], cwd=top, capture_output=True, text=True)
+            if not r.returncode:
+                break
+        else:
+            out.append(f"proof file {f} is not in build.commit {sha[:10]} (a path from proof.cwd or the repo root)")
+            continue
+        if f.endswith(".go") and SYNCTEST.search(r.stdout):
+            continue
+        comment = ("#",) if f.endswith(HASH_COMMENT) else ("//", "/*", "* ")
+        for n, line in enumerate(r.stdout.splitlines(), 1):
+            m = not line.lstrip().startswith(comment) and SLEEP.search(line)
+            if m:
+                out.append(f"{f}:{n} waits a fixed time ({m.group(0).strip()}): drive time with a fake clock or a "
+                           f"scheduler (fc.scheduler, fake timers, synctest), or give proof.sleep_allowed['{f}'] a reason")
+                break
+
+
+def check_authz_needed(qa, out):
+    """config.json authz_paths (a regex): a diff that touches a matching non-test file (routes, handlers,
+    policies of a multi-tenant API) needs an authz matrix in proof.techniques, or proof.authz_none with why."""
+    rx = config().get("authz_paths")
+    pr = qa.get("proof") or {}
+    if not rx or any(authz_counts(qa, x) for x in pr.get("techniques") or []) \
+            or str(pr.get("authz_none", "")).strip():
+        return
+    try:
+        rx = re.compile(rx)
+    except (re.error, TypeError):
+        out.append(f"config.json authz_paths is not a valid regex: {rx!r}")
+        return
+    b = qa.get("build") or {}
+    try:
+        files = git("diff", "--name-only", b["base"], b["commit"], cwd=pr.get("cwd")).splitlines()
+    except (Exception, SystemExit):
+        out.append("authz_paths is set but the diff build.base..build.commit can not be read (build.base, "
+                   "build.commit, proof.cwd)")
+        return
+    hit = [f for f in files if rx.search(f) and not TESTISH.search(f)]
+    if hit:
+        out.append(f"the diff touches {hit[:4]} (config authz_paths): add a passing authz technique for a ticket "
+                   f"(roles x routes from the router, denied cells asserted) or proof.authz_none with why")
 
 
 def cell_ok(qa, case, plat, out, need_newer):

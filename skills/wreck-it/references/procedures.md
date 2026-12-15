@@ -20,6 +20,8 @@ Pick by kind of target (SKILL.md step 3), not all of them every time. Background
 | P7 | Chaos / fault injection | real faults on real infrastructure | missing timeouts, bulkheads, retry storms, stuck states | medium |
 | P8 | Metamorphic | relations between two runs | wrong answers where nobody knows the right one | low |
 | P9 | Shadow | real traffic to old and new | behaviour differences in a rewrite or swap | medium |
+| P10 | Differential | generated inputs through two implementations | drift in a rewrite, migration or client/server parity | low |
+| P11 | Authz matrix | the router's route list × actors | a route that skips the check its siblings make (IDOR) | medium |
 
 ## Oracles: intent, not internals
 
@@ -177,6 +179,13 @@ for (let seed = 1; seed <= 10_000; seed++) {
 }
 ```
 
+No fixed waits anywhere in these tests: a `sleep`, `waitForTimeout` or `new Promise(r => setTimeout(r, n))`
+hides the race on a fast machine and flakes on a slow one. The gate rejects them in proof files unless
+`proof.sleep_allowed` gives the file a reason. `sleep(0)` only yields and passes. Outside JS:
+`testing/synctest` plus `go test -race` (Go; a file that imports synctest may call `time.Sleep`, which moves its
+fake clock), Lincheck (JVM), Shuttle or Loom (Rust). A sleep on another mock clock (trio, anyio) goes in
+`sleep_allowed` with that reason.
+
 Background: FoundationDB simulates its whole cluster this way; TigerBeetle's VOPR replays any
 failure from a seed plus a commit.
 
@@ -236,6 +245,31 @@ moved, a client library or SDK bump, a new search engine, a refactored mapper.
   dropped key or a changed value is a finding.
 - Backend in production: Istio / Envoy mirroring, GitHub Scientist style experiments, ramped
   1% → 100%.
+
+## P10 Differential
+
+For a rewrite (v1 to v2, REST to GraphQL, a moved endpoint, a platform migration) or the same calculation in
+two places (price on the client and on the server). Feed the same generated inputs (2,000 or more, from the P2
+generators) through both, normalise what may differ (timestamps, ids, key order) and fail on any other
+difference: discount order, rounding, a dropped field.
+
+- Offline and in CI, unlike P9: no traffic, no production. The old side is `build.base` checked out in a
+  worktree, the old service on staging, or the server's function called directly.
+- Record `runs` and `against` in the technique. Agreement is not correctness: both sides can share a bug, so
+  pair it with a P2 property for the rule itself.
+
+## P11 Authz matrix from the router
+
+For any change to a route, handler, middleware or permission check of an API with more than one user or
+tenant. The route list comes from the router at the commit (the Express router stack, Fastify
+`printRoutes`, Spring `RequestMappingHandlerMapping`, the framework's route table), never from the API docs: an
+undocumented route is where the hole is.
+
+- Actors: anon, each role, a user of tenant A and of tenant B, an expired session (`security.md`).
+- One test per cell, generated from the two lists. Each denied cell asserts 401/403/404 and no payload from
+  the other tenant; a new route without a cell fails the test, so the next route is covered too.
+- Record `roles`, `routes`, `denied` and `routes_from`. Run against a local or staging server with test
+  tenants, never production data.
 
 ## Extras
 
