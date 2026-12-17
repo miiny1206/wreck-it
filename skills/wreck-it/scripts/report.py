@@ -25,6 +25,19 @@ E = html.escape
 
 
 
+
+def before_src(qa, c):
+    return qa.get("links", {}).get(f"{c['id']}-before") or c.get("before", "")
+
+
+def before_text(qa, c):
+    """The bug on base, shot while reproducing it: a link next to the after, never a case of its own."""
+    b = before_src(qa, c)
+    if not b:
+        return ""
+    return f" **Before the fix:** [{c['id']} on base]({b})" if b.startswith(("http", "/api/")) \
+        else f" **Before the fix:** {os.path.basename(b)} (not uploaded)"
+
 def ref_text(b):
     """build.ref for people: a string as it is, a per-platform object as "ios <id>, android <id>"."""
     r = b.get("ref", "")
@@ -271,6 +284,10 @@ def page(qa, ticket=None):
         if g:
             shows += (f'<br><x-link href="{E(gurl)}">{E(grid_label(g))}</x-link>' if gurl
                       else f"<br>{E(grid_label(g))} ({E(os.path.basename(g.get('_page', '')))})")
+        bf = before_src(qa, c)
+        if bf:
+            shows += (f'<br><x-link href="{E(bf)}">Before the fix (base)</x-link>' if bf.startswith(("http", "/api/"))
+                      else f"<br>Before the fix (base): {E(os.path.basename(bf))}")
         for i, st in enumerate(c.get("stills", [])):
             src = still_src(qa, c, i, st)
             cap = E(st.get("caption", "close-up"))
@@ -460,7 +477,7 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
         miss = [PLAT.get(p, p) + (f" ({why})" if why else "") for p in P for v, why in [cell(qa, c, p)]
                 if not v and p not in covered]
         text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "") + \
-            (f" **Not shown on:** {'; '.join(miss)}" if miss else "")
+            (f" **Not shown on:** {'; '.join(miss)}" if miss else "") + before_text(qa, c)
         L.append(f"| {c['id']} | {text} | {c.get('result', '')} | {grid_cell(qa, c)} | {' · '.join(vids) or '—'} |")
         for i, st in enumerate(c.get("stills", [])):
             src = still_src(qa, c, i, st)
@@ -476,7 +493,7 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
                 cells.append(os.path.basename(v))
             else:  # a short reason saves QA asking why; a long one is on the report page
                 cells.append(f"no video ({why})" if why and len(why) <= 40 else "no video")
-        text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "")
+        text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "") + before_text(qa, c)
         L.append(f"| {c['id']} | {text} | {c.get('result', '')} | " + " | ".join(cells) + " |")
         for i, st in enumerate(c.get("stills", [])):  # evidence too small in the video, a row of its own: never a big image
             col = st.get("platform") or next((p for p in P if cell(qa, c, p)[0]), P[0])
@@ -596,6 +613,7 @@ def main():
             upload_grid(c)
             for p in plats(qa):
                 upload(f"{c['id']}-{p}", c.get(p, ""))
+            upload(f"{c['id']}-before", c.get("before", ""))
             for i, st in enumerate(c.get("stills", [])):
                 upload(still_key(c, i), st.get("src", ""))
         json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)

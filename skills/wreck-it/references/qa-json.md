@@ -37,6 +37,7 @@
             "result": "Pass", "grid": "grids/REPRO-01.json",
             "ios": "clips/REPRO-01-ios.mp4 (a clip, only with video_reason)", "android": "not filmed: shared JS, same code path",
             "video_reason": "the bug is in the swipe",
+            "before": "Repro only: clips/REPRO-01-before.mp4 or a screenshot of the bug on base, shot while reproducing it",
             "note": "", "watch_note": "only what QA must know to read this video right (a relaunch by the driver)",
             "stills": [{"src": "zoomed frame of evidence too small in the video", "caption": "status bar icon"}],
             "from_proof": "Edge only: the counterexample that showed the risk",

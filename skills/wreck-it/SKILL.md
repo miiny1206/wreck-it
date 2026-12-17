@@ -13,6 +13,18 @@ A ticket is done when `qa.json` holds three things and `verdict.py` passes:
 3. **Handoff.** What QA would otherwise ask: scope, build, platforms, side defects, questions with an owner,
    setup, dependencies.
 
+Order, so nothing is shot twice:
+
+1. Reproduce on base. For a bug, record the before right then (`case.before`); base does not change, so it
+   is never shot again. A task has no before.
+2. Fix, with the proof tests and the machine regression (Step 1).
+3. Freeze the commit: the verifier runs `verdict.py prove`, then the code review when verify-gate calls for one.
+4. Shoot last, once, on the build QA gets: the after of each bug, or for a task its QA and Edge cases,
+   plus Smoke and Regression.
+
+The gate rejects an after grid or clip made before the passing `prove`: a fix from the proof or the review
+would leave it showing other code.
+
 The scripts enforce the details. `verdict.py status qa.json` prints what is missing, in order; that list is
 the next step, also after a context compaction. When QA asks back or reopens, add a check to a script or a
 test to the repo, never a paragraph here.
@@ -24,7 +36,8 @@ dir: `~/.claude/test-sessions/<repo>/<ticket or batch>/`. Team details live in `
 
 - **Writer** wrote the change. It writes the proof tests and drafts `qa.json` (tickets, scope, cases with
   Expected, questions). Before handing over, it runs `/deslop` on its diff. It never films its own fix and
-  never records the verdict.
+  never records the verdict. A look at the fix on a device while fixing is a preview: no grids, trims or
+  captions, never reported as evidence.
 - **Verifier** is fresh and never saw the implementation. Give it the ticket, `qa.json` and the build, not the
   writer's summary. It runs the proof, shoots the evidence, fills results and runs `verdict.py record`.
 - Nobody else, unless verify-gate asks for a code review (native, payment, auth, data loss).
@@ -85,7 +98,7 @@ Pick one technique by the shape of the change. A machine picks the inputs or tes
 
 ## Step 2: evidence
 
-Shoot on the build QA gets. `verdict.py ships qa.json --write` says whether that is an OTA or a binary;
+Shoot only after `prove` passed at the commit and any due code review is settled. Shoot on the build QA gets. `verdict.py ships qa.json --write` says whether that is an OTA or a binary;
 `references/shipping.md` has the OTA-first flow, the local release build and its env check, and the
 store-signing preflight.
 

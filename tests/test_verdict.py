@@ -882,6 +882,28 @@ class TeamRules(Gate):
         self.requa(cases=self.cases(c1=self.grid("C1", first_shot=1000.0)))
         self.assert_issue(self.record("merge"), "screenshots taken before the commit")
 
+    def test_evidence_shot_before_prove_passed(self):
+        """The writer films its own fix, then the proof runs: the shots predate the commit standing."""
+        self.config()
+        self.grid_qa()
+        log = os.path.join(self.tmp, "qa", "proof.log")
+        body = open(log).read()
+        self.assertRegex(body, r"(?m)^proved_at=\d+$")
+        open(log, "w").write(re.sub(r"(?m)^proved_at=\d+$", f"proved_at={int(time.time()) + 3600}", body))
+        self.assert_issue(self.record("merge"), "made before `verdict.py prove` passed")
+
+    def test_before_shot_on_base_is_kept_and_must_exist(self):
+        """The before is shot while reproducing, long before prove: it is not refused for its age."""
+        self.config()
+        self.grid_qa()
+        b = os.path.join(self.tmp, "qa", "grids", "C1-before.png")
+        open(b, "wb").write(b"png")
+        os.utime(b, (1000, 1000))
+        self.requa(cases=self.cases(before="grids/C1-before.png"))
+        self.ok(self.record("merge"))
+        self.requa(cases=self.cases(before="grids/missing.png"))
+        self.assert_issue(self.record("merge"), "before grids/missing.png does not exist")
+
     def test_grid_record_edited_beside_the_page(self):
         self.config()
         self.grid_qa()

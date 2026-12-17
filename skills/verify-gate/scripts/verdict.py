@@ -97,6 +97,18 @@ def commit_time(qa):
         return 0
 
 
+def proved_at(qa):
+    """When the passing `prove` finished. Evidence is shot after it: a grid or clip made before the proof
+    passed was made before anyone knew the commit would stand, and a fix from the proof or a code review
+    would leave it showing other code."""
+    log = rel(qa, (qa.get("proof") or {}).get("log", "proof.log"))
+    try:
+        m = re.search(r"^proved_at=(\d+)", open(log, errors="ignore").read(4000), re.M)
+    except OSError:
+        return 0
+    return int(m.group(1)) if m else 0
+
+
 def repro_runs(log):
     """`prove` writes one line per repro: repro\t<base>\t<head>\t<command>. Only these count; the
     base/head fields a writer types into qa.json do not."""
@@ -574,9 +586,32 @@ def fingerprint_skipped_for_js(qa, want=None):
     return want == "ota"
 
 
+def shot_too_early(qa, case, plats, out, pt):
+    """Order: prove, then code review if one is due, then shoot. Evidence from before the passing prove
+    is a writer's preview, not proof; shoot it again on the frozen commit."""
+    if not pt:
+        return
+    when = []
+    if case.get("grid"):
+        side = rel(qa, case["grid"])
+        try:
+            when.append(("grid", float(json.load(open(side)).get("first_shot") or 0)))
+        except (OSError, ValueError):
+            pass
+    for p in plats:
+        v = str(case.get(p) or "")
+        if v and not v.lower().startswith("not filmed") and os.path.exists(rel(qa, v)):
+            when.append((f"{p} clip", os.path.getmtime(rel(qa, v))))
+    for what, t in when:
+        if t and t < pt - 1:
+            out.append(f"{case['id']}: {what} was made before `verdict.py prove` passed at this commit; "
+                       f"prove first (and review, when due), then shoot")
+
+
 def check_cases(qa, out, stage):
     cases = qa.get("cases", [])
     ct = commit_time(qa)
+    pt = proved_at(qa)
     plats = qa.get("platforms", ["ios", "android"])
     grid_mode = evidence_mode() == "grid"
     lv = levels()
@@ -610,6 +645,9 @@ def check_cases(qa, out, stage):
             if not got:
                 out.append(f"{c.get('id')}: " + ("no evidence: a screenshot grid (`grid.py`), or a video with video_reason"
                                                   if grid_mode else "not filmed on any platform"))
+            shot_too_early(qa, c, plats, out, pt)
+            if c.get("before") and not os.path.exists(rel(qa, c["before"])):
+                out.append(f"{c['id']}: before {c['before']} does not exist")
             if tid in filmed:
                 filmed[tid].update(got)
         if str(c.get("result", "")).lower() not in PASSES:
@@ -1308,6 +1346,7 @@ def prove(qa, pr, log):
         wt.close()
     with open(log, "w") as f:
         f.write(f"sha={sha}\nexit={rc}\nisolated=worktree\nwreckit={skill_version()}\nseconds={time.time() - t:.0f}\n"
+                f"proved_at={time.time():.0f}\n"
                 f"cloned={','.join(wt.cloned)}\ncommand={pr['command']}\n" +
                 "".join(l for l in lines if l.startswith("repro\t")) + setup +
                 f"---- output\n{out}\n" + "".join(l for l in lines if not l.startswith("repro\t")))
