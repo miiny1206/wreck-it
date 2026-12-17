@@ -1135,6 +1135,26 @@ class TeamRules(Gate):
                                     s1=self.grid("S1", build=f"OTA ios aaaaaa android bbbbbb, commit {self.head[:7]}")))
         self.assertNotIn("does not name the OTA", self.record("merge").stdout)
 
+    def test_ota_first_case_the_ota_does_not_reach_names_only_the_commit(self):
+        """A regression case on another app that gets no OTA: its evidence names the commit, not an update id."""
+        self.config(ota_first=True)
+        self.grid_qa(build__ships="ota", build__channel="ota", build__ref="upd-9")
+        local = self.grid("C1", build=f"other app, local release, commit {self.head[:7]}")
+        self.requa(cases=self.cases(c1=local, s1=self.grid("S1", build=f"OTA upd-9, commit {self.head[:7]}")))
+        self.assert_issue(self.record("merge"), "C1: the grid's --build")
+        self.requa(cases=self.cases(c1=local, s1=self.grid("S1", build=f"OTA upd-9, commit {self.head[:7]}"),
+                                    no_ota="the other app gets no OTA in this change"))
+        self.assertNotIn("does not name the OTA", self.record("merge").stdout)
+
+    def test_side_defect_fixed_in_its_own_commit_needs_no_ticket(self):
+        self.config()
+        self.grid_qa()
+        self.requa(cases=self.cases(), side_defects=[{"what": "typecheck fails on base", "ticket": "", "pre_existing": True}])
+        self.assert_issue(self.record("ready"), "has no ticket id and no fixed_in commit")
+        self.requa(cases=self.cases(),
+                   side_defects=[{"what": "typecheck fails on base", "fixed_in": "4f8dcfd2b", "pre_existing": True}])
+        self.assertNotIn("side defect", self.record("ready").stdout)
+
     def test_grid_of_another_case(self):
         self.config()
         self.grid_qa()

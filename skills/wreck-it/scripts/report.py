@@ -359,7 +359,7 @@ def page(qa, ticket=None):
          lambda x: [E(x.get("reviewer", "")), E(x.get("verdict", "")), E(x.get("points", ""))],
          "Each reviewer read the ticket and the code from one point of view, without the author's summary."
          if qa.get("reviews") else "")
-    sect("side_defects", "Side defects", ["What", "Ticket"], lambda x: [E(x.get("what", "")) + (" (pre-existing)" if x.get("pre_existing") else ""), E(x.get("ticket", ""))])
+    sect("side_defects", "Side defects", ["What", "Ticket"], lambda x: [E(x.get("what", "")) + (" (pre-existing)" if x.get("pre_existing") else ""), E(x.get("ticket") or (f"fixed in {x['fixed_in']}" if x.get("fixed_in") else ""))])
     sect("dependencies", "Depends on", ["Ticket", "Status", "Note"],
          lambda x: [E(x.get("ticket", "")), E(x.get("status", "")), E(x.get("note", ""))])
     sect("questions", "Open questions", ["Question", "For", "Owner", "Answer"],
@@ -458,10 +458,16 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     if setup:
         L += ["", "**Before you start:**"] + [f"- {x}" for x in setup]
     side = [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]
-    if side:
+    filed = [x for x in side if x.get("ticket")]
+    fixed = [x for x in side if not x.get("ticket") and x.get("fixed_in")]
+    if filed:
         L += ["", "**Found during testing, filed as its own ticket:**"] + [
             f"- {x.get('ticket')}" + (" (pre-existing, not caused by this change)" if x.get("pre_existing") else "")
-            + f": {x.get('what')}" for x in side]
+            + f": {x.get('what')}" for x in filed]
+    if fixed:
+        L += ["", "**Found during testing, fixed in a commit of its own:**"] + [
+            f"- {x.get('fixed_in')}" + (" (pre-existing, not caused by this change)" if x.get("pre_existing") else "")
+            + f": {x.get('what')}" for x in fixed]
     shown = [c for c in cases if str(c.get("kind", "")).lower() != "machine"]
     machine = [c for c in cases if str(c.get("kind", "")).lower() == "machine"]
     P = plats(qa)

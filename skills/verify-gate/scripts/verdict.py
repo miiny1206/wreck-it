@@ -36,6 +36,7 @@ import sys
 import time
 
 DIR = os.path.expanduser(os.environ.get("WRECKIT_VERDICTS", "~/.claude/verdicts"))
+SHA = re.compile(r"^[0-9a-f]{7,40}$")
 TICKET = re.compile(r"^#?[A-Za-z][A-Za-z0-9]*-\d+$|^#?\d+$")
 TECHNIQUES = {"example", "property", "model", "fuzz", "metamorphic", "golden", "contract", "simulation",
               "mutation", "chaos", "shadow", "differential", "load", "authz"}
@@ -406,7 +407,7 @@ def cell_ok(qa, case, plat, out, need_newer):
         return True
     if meta.get("sha256") and meta["sha256"] != sha256(p):
         out.append(f"{case['id']} {plat}: clip changed after film.py made it (sha256 differs)")
-    bad = build_named(qa, meta.get("build", ""))
+    bad = build_named(qa, meta.get("build", ""), case)
     if bad:
         out.append(f"{case['id']} {plat}: the clip's --build '{meta.get('build')}' {bad}")
     if str(case.get("result", "")).lower() in PASSES and not str(meta.get("result", "")).lower().startswith("pass"):
@@ -430,14 +431,15 @@ def cell_ok(qa, case, plat, out, need_newer):
 END_CARD_S = 4.0  # film.py adds a result card of this length after the recording
 
 
-def build_named(qa, text):
+def build_named(qa, text, case=None):
     """Evidence names the build it was shot on: the commit always, and the OTA update id when QA gets an OTA
-    that is already out. Returns what is wrong, or None."""
+    that is already out. A case with `no_ota` (why: a regression case on another app the OTA does not reach)
+    names only the commit. Returns what is wrong, or None."""
     b = qa.get("build") or {}
     sha = b.get("commit", "")
     if sha and not any(w in sha for w in re.findall(r"\b[0-9a-f]{7,40}\b", text or "")):
         return f"does not name commit {sha[:7]}"
-    if is_ota_first(b) and b.get("channel") == "ota":
+    if is_ota_first(b) and b.get("channel") == "ota" and not str((case or {}).get("no_ota", "")).strip():
         for ref in ota_refs(b).values():
             if not names_ref(ref, text):
                 return f"does not name the OTA {ref} (build.ref, or its first 6+ characters) it was shot on"
@@ -498,7 +500,7 @@ def grid_ok(qa, case, out, need_newer):
     if need_newer and meta.get("shots") and (not meta.get("first_shot") or meta["first_shot"] < need_newer):
         out.append(f"{case['id']}: grid holds screenshots taken before the commit it claims to show: "
                    f"`grid.py reset`, then shoot again on the build")
-    bad = build_named(qa, meta.get("build", ""))
+    bad = build_named(qa, meta.get("build", ""), case)
     if bad:
         out.append(f"{case['id']}: the grid's --build '{meta.get('build')}' {bad}")
     if not meta.get("shots"):
@@ -950,8 +952,9 @@ def check_handoff(qa, out):
             if not TICKET.match(str(n.get("ticket", ""))) and not n.get("why"):
                 out.append(f"{t['id']}: not fixed '{n.get('item')}' has no ticket and no why")
     for s in qa.get("side_defects", []):
-        if not TICKET.match(str(s.get("ticket", ""))):
-            out.append(f"side defect '{s.get('what')}' has no ticket id; create one before handoff")
+        if not TICKET.match(str(s.get("ticket", ""))) and not SHA.match(str(s.get("fixed_in", ""))):
+            out.append(f"side defect '{s.get('what')}' has no ticket id and no fixed_in commit; "
+                       f"fix it in a commit of its own or create a ticket before handoff")
     for q in qa.get("questions", []):
         if not q.get("owner"):
             out.append(f"question '{q.get('q', '')[:50]}' has no owner (a person's name)")
