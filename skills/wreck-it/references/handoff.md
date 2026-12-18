@@ -35,6 +35,16 @@ proof). Review findings, dependencies, signing, risks, release blockers, not-fix
 anyone else are on the report page, never in the comment. In a batch, each ticket's comment holds only
 its items (tag questions, risks and hand tests with `ticket`, dependencies and side defects with `for`).
 
+**The report page is read by the whole organisation.** Write it in a neutral voice: no first person, no
+"you", and no one's name or form of address in headings or text ("Answers to review questions", not
+"Answers to <reviewer>'s questions"; "waived by the product owner", not a name). A decision states its role
+and date. Keep every status line current on each republish: an MR that was closed, replaced or merged is
+named in its new state, never still "waiting for review". When the change alters how stored content
+renders, the report counts the effect on production data read-only before the deploy and states its
+coverage (items read, items the account could not open) next to the result; ship the script so a reviewer
+with wider access can rerun it. A setting checked by behaviour instead of by reading its configuration says
+so ("checked by reusing an old token", not "the setting is off").
+
 **The merge request.** `report.py mr qa.json [--ticket X]` writes its description for the reviewer, who does read
 code: (1) per change group the root cause, the fix and what a user notices; (2) commands with their result,
 toolchain versions, repro on base and on the fix, the build and store it was tried on, the cases with links;
