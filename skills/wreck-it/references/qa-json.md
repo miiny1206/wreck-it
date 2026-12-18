@@ -15,6 +15,7 @@
            "ships": "ota|binary|deploy|none", "ships_reason": "only when overriding `verdict.py ships`",
            "fingerprint": {"ios": {"base": "<hash>", "head": "<hash>"}, "commits": "<base>..<head>", "deps_installed": true},
            "same_as": {"env": "CI env vault, staging", "runtime": "6.2.8", "config": "release", "compare": "optional: SAME"},
+           "toolchain": {"tsc": "5.9.2 (only what `prove` does not log: it logs node, bun, python3, go, ...)"},
            "bundle": "bundle id and which store/staging", "commit": "<sha>", "base": "<base sha>",
            "qa_build": "the build QA installs, filled when it is out: staging 6.2.8 (27), iOS and Android",
            "contains": ["APP-153"], "missing": ["what QA might expect that is not in it"]},
@@ -29,6 +30,7 @@
                           {"name": "authz", "roles": ["anon", "tenant A", "tenant B"], "routes": 31, "denied": 62,
                            "routes_from": "the router's route list at the commit", "result": "pass"}],
            "sleep_allowed": {"e2e/flush.test.ts": "only when a real external process must finish: why"},
+           "skipped_tests": {"src/cart/cart.test.ts": "why a skip, todo or only in a changed test file stays"},
            "authz_none": "only with authz_paths: why this route change needs no matrix",
            "mutation": {"tool": "stryker", "files": ["..."], "killed": 40, "total": 44, "score": 91,
                         "survivors_note": "4 equivalent", "survivors_unexplained": 0},
@@ -53,7 +55,14 @@
  "side_defects": [{"what": "...", "ticket": "APP-171 (or fixed_in)", "fixed_in": "commit sha, when fixed in a commit of its own",
                    "for": "APP-153", "pre_existing": false}],
  "dependencies": [{"ticket": "APP-52", "status": "Need Info", "note": "..."}],
- "risks": [{"risk": "...", "what": "..."}],
+ "changes": [{"area": "Cart create", "ticket": "APP-153 (or tickets: [...]; none = every ticket)",
+              "root_cause": "why it broke, or what was missing for a task", "fix": "what the code does now",
+              "behavior_change": "what a user or merchant notices, or none: <why>"}],
+ "risks": [{"risk": "...", "what": "what happens if it comes true", "severity": "low|medium|high",
+            "mitigation": "what limits it", "evidence": "the test, case or run that shows it, or none: <why>",
+            "ticket": "APP-153"}],
+ "rollout": {"target": "main", "plan": "through the integration environment, then production",
+             "notes": ["how to turn it off or roll it back"]},
  "release_blockers": [{"item": "publish package x", "why": "CI of every brand fails without it"}],
  "regression_summary": "No regression found. ...",
  "regression": [{"code": "shared code changed", "effect": "effect on other callers or brands"}],
@@ -65,3 +74,15 @@
 
 Empty lists are fine and say "I looked". Missing keys fail the gate. `verdict.py status` prints the
 next steps in this order before what is missing; after a context compaction, follow that list.
+
+## Changes and risks
+
+The reviewer of the merge request reads `changes` and `risks` (`report.py mr`), so the gate asks for them at
+both stages. Before writing `risks`, answer these; an answer that leaves something open is a risk:
+
+- Do the new tests run offline and alone, or do they need DNS, a clock, another test's state?
+- Does the fix reuse the mechanism the code already has (a lock, a queue, a cache), or add a second one that
+  can race with it?
+- Was it compared on real stored data, old and new result side by side, not only on fixtures?
+- Where else does the same mistake live? Name what was searched, and whether a lint rule can stop the next one.
+- Is the target branch right, and does it pass the integration environment first or go straight to production?

@@ -120,6 +120,8 @@ class Gate(unittest.TestCase):
                       {"id": "S1", "kind": "Smoke", "shows": "main journey", "expected": "works", "result": "pass",
                        "ios": self.clip("s1-ios"), "android": self.clip("s1-android")}],
             "side_defects": [], "questions": [], "dependencies": [], "risks": [],
+            "changes": [{"area": "Parser", "root_cause": "json.loads got an empty string", "fix": "empty input is {}",
+                         "behavior_change": "no crash on empty input"}],
             "qa": {"hand_tests": [], "setup": []},
         }
         for k, v in over.items():
@@ -696,6 +698,60 @@ class Invariant(Gate):
 
 
 
+class ReviewPack(Gate):
+    """What a reviewer asked for by hand: root cause, behaviour change, risks with evidence, skipped tests."""
+    RISK = {"risk": "old callers", "what": "get {}", "severity": "low", "mitigation": "same type", "evidence": "C1"}
+
+    def status(self, stage="merge", **over):
+        self.qa(**over)
+        self.prove()
+        return self.run_v("status", self.qa_path, "--stage", stage)
+
+    def test_changes_are_required_at_both_stages(self):
+        self.std_repo()
+        self.assertEqual(self.status().returncode, 0)
+        for stage in ("merge", "ready"):
+            self.assert_issue(self.status(stage, changes=[]), "changes missing")
+        self.assert_issue(self.status(changes__0__root_cause=" "), "'root_cause' missing")
+        self.assert_issue(self.status(changes__0__behavior_change=""), "'behavior_change' missing")
+        self.assert_issue(self.status(changes__0__ticket="APP-9"), "APP-1: no entry in changes covers it")
+
+    def test_a_risk_needs_severity_mitigation_and_evidence(self):
+        self.std_repo()
+        r = self.status(risks=[self.RISK])
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for k in ("severity", "mitigation", "evidence"):
+            self.assert_issue(self.status(risks=[{**self.RISK, k: ""}]), k)
+        self.assert_issue(self.status(risks=[{**self.RISK, "severity": "scary"}]), "severity must be")
+
+    def test_a_skipped_test_in_a_changed_test_file_needs_a_reason(self):
+        head = {"calc.py": FIXED, "test_bug.py": GOOD_TEST, "src/a.test.ts": "// it.skip('in a comment')\nit.skip('x', f)\n"}
+        self.make_repo({"calc.py": BUGGY, "src/old.test.ts": "it.skip('not touched', f)\n"}, head)
+        r = self.status()
+        self.assert_issue(r, "src/a.test.ts has a test that does not run (line 2 it.skip)")
+        self.assertNotIn("old.test.ts", r.stdout)
+        r = self.status(proof__skipped_tests={"src/a.test.ts": "needs the new runner, APP-7"})
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_skip_markers(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("verdict", VERDICT)
+        v = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v)
+        for x in ("it.skip('a')", "test.each([1]).skip", "describe.only('a')", "test.todo('a')", "xit('a')",
+                  "@pytest.mark.skip", "@unittest.skipIf(x)", "t.Skip(\"a\")", "test.concurrent.skip('a')", "#[ignore]"):
+            self.assertEqual(bool(v.SKIPPED.search(x)), x != "test.each([1]).skip", x)
+        for x in ("it('skips the line', f)", "rows.skip(2)", "fit = 3", "submit('a')", "readonly.only", "list.Skip(2)",
+                  "iterator.skip(1)", "outfit('a')"):
+            self.assertFalse(v.SKIPPED.search(x), x)
+
+    def test_prove_logs_the_toolchain(self):
+        self.std_repo()
+        self.qa()
+        self.prove()
+        self.assertRegex(self.log(), r"(?m)^toolchain=python3 \d+\.\d+")
+
+
 REPORT = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "report.py")
 
 
@@ -738,6 +794,39 @@ class Report(Gate):
         for gone in ("Should the icon be white?", "APP-2 only question", "fuzz", "APP-9", "first tap", "old cache",
                      "APP-2 setup only"):
             self.assertNotIn(gone, out, gone + " belongs on the report page or another ticket")
+
+    def test_mr_description_has_the_four_parts_for_one_ticket(self):
+        q = json.load(open(self.qa_path))
+        q.update(report_url="https://r.example/x", rollout={"target": "main", "plan": "int first"},
+                 risks=[{"risk": "a|b", "what": "slow", "severity": "low", "mitigation": "m", "evidence": "C1",
+                         "ticket": "APP-1"}, {"risk": "only two", "ticket": "APP-2"}],
+                 changes=[{"area": "Parser", "ticket": "APP-1", "root_cause": "rc", "fix": "fx", "behavior_change": "bc"},
+                          {"area": "Other", "ticket": "APP-2", "root_cause": "r2", "fix": "f2", "behavior_change": "b2"}])
+        q["cases"][0]["ticket"] = "APP-1"
+        json.dump(q, open(self.qa_path, "w"))
+        self.prove()
+        r = self.rep("mr", self.qa_path, "--ticket", "APP-1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.strip().endswith("mr-APP-1.md"))
+        out = open(r.stdout.strip()).read()
+        heads = [l for l in out.splitlines() if l.startswith("## ")]
+        self.assertEqual(heads, ["## 1. What changed", "## 2. How it was tested", "## 3. Risks", "## 4. Report and rollout"])
+        for x in ("**Root cause:** rc", "**What a user notices:** bc", "exit 0", "python3 test_bug.py", "base fail, fix pass",
+                  "| a\\|b | low | slow | m | C1 |", "https://r.example/x", "Target branch: main", "Plan: int first",
+                  "| S1 |"):
+            self.assertIn(x, out)
+        self.assertRegex(out, r"\*\*Toolchain:\*\* python3 \d")
+        for gone in ("r2", "only two", "fuzz", "APP-2"):
+            self.assertNotIn(gone, out)
+        self.assertNotEqual(self.rep("mr", self.qa_path, "--ticket", "APP-404").returncode, 0)
+
+    def test_mr_says_what_is_not_stated(self):
+        q = json.load(open(self.qa_path))
+        del q["changes"]
+        json.dump(q, open(self.qa_path, "w"))
+        out = open(self.rep("mr", self.qa_path).stdout.strip()).read()
+        for x in ("Not stated.", "no recorded run", "**Report:** not published", "Rollout: not stated"):
+            self.assertIn(x, out)
 
     def test_summary_and_stills(self):
         q = json.load(open(self.qa_path))

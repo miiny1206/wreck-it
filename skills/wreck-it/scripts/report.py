@@ -3,6 +3,8 @@
 
   report.py html    <qa.json> [--out report.html]     the QA report; every case row links its grid and clips
   report.py comment <qa.json> [--ticket APP-1] [--status "Ready for Test"] [--out comment.md]
+  report.py mr      <qa.json> [--ticket APP-1] [--out mr.md]   the merge request description: what changed and why,
+                                                     how it was tested, risks, report link and rollout
   report.py links   <qa.json> --set <CASE>-<platform>=<url> ...   store uploaded clip links in qa.json
   report.py publish <qa.json> --slug <prefix> [--visibility domain]
         uploads every grid page, clip and still, then the report, through $WRECKIT_PUBLISH (default ~/.config/wreck-it/publish.sh:
@@ -263,6 +265,12 @@ def page(qa, ticket=None):
     if crow:
         s.append(f'<x-section heading="Check level and checklist">{table(["Ticket", "Level", "Checklist"], crow)}</x-section>')
 
+    if qa.get("changes"):
+        s.append('<x-section heading="What changed and why">'
+                 + table(["Area", "Root cause", "Fix", "What a user notices"],
+                         [[E(str(x.get(k) or "—")) for k in ("area", "root_cause", "fix", "behavior_change")]
+                          for x in qa["changes"] if mine(x)]) + "</x-section>")
+
     # cases
     rows = []
     for c in cases:
@@ -335,7 +343,11 @@ def page(qa, ticket=None):
          lambda x: [E(x.get("code", "")), E(x.get("effect", ""))], qa.get("regression_summary", ""))
     sect("release_blockers", "Before release (not QA items)", ["Item", "Why"],
          lambda x: [E(x.get("item", "")), E(x.get("why", ""))])
-    sect("risks", "Risks", ["Risk", "What happens"], lambda x: [E(x.get("risk", "")), E(x.get("what", ""))])
+    sect("risks", "Risks", ["Risk", "Severity", "What happens", "Mitigation", "Evidence"],
+         lambda x: [E(str(x.get(k) or "—")) for k in ("risk", "severity", "what", "mitigation", "evidence")])
+    ro = rollout_lines(qa)
+    if ro:
+        s.append('<x-section heading="Rollout"><ul>' + "".join(f"<li>{E(x)}</li>" for x in ro) + "</ul></x-section>")
 
     # machine proof + bugs found
     rows = []
@@ -546,6 +558,116 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     return "\n".join(L) + "\n"
 
 
+# ---------------------------------------------------------------- merge request
+def proof_head(qa):
+    """The header `verdict.py prove` wrote (sha, exit, toolchain, ...) and its repro lines, or ({}, {})."""
+    p = (qa.get("proof") or {}).get("log", "proof.log")
+    p = p if os.path.isabs(p) else os.path.join(os.path.dirname(qa["_path"]), p)
+    head, repro = {}, {}
+    try:
+        for line in open(p, errors="ignore"):
+            if line.startswith("----"):
+                break
+            if line.startswith("repro\t"):
+                _, base, at_head, cmd = line.rstrip("\n").split("\t", 3)
+                repro[cmd] = (base, at_head)
+            elif "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                head.setdefault(k, v)
+    except OSError:
+        pass
+    return head, repro
+
+
+def rollout_lines(qa):
+    """Where the change goes: `rollout` {"target": branch, "plan": "through int, then production", "notes": []}."""
+    r = qa.get("rollout") or {}
+    L = [f"Target branch: {r['target']}"] if r.get("target") else []
+    L += [f"Plan: {r['plan']}"] if r.get("plan") else []
+    return L + [str(x) for x in r.get("notes") or []]
+
+
+def md(x):
+    """Text inside a markdown table cell."""
+    return re.sub(r"\s*\n\s*", " ", str(x or "—")).replace("|", "\\|")
+
+
+def mr(qa, ticket=None):
+    """The description a reviewer reads, in four parts: what changed and why, how it was tested, risks, and
+    the report with the rollout. Missing parts are printed as missing, so nobody has to ask whether they were
+    looked at. The reader knows the code, so commands and commits stay."""
+    ts, cases, mine = tickets_of(qa, ticket), cases_of(qa, ticket), for_ticket(ticket)
+    b, pr = qa.get("build", {}), qa.get("proof", {})
+    if ticket:  # the run's smoke covers every ticket of the batch
+        cases = cases + [c for c in qa.get("cases", []) if c.get("kind") == "Smoke" and c not in cases]
+    L = [t["summary"] if len(ts) == 1 else f"- **{t['id']}**: {t['summary']}" for t in ts if t.get("summary")]
+    L = L or [qa.get("headline", "")]
+
+    L += ["", "## 1. What changed"]
+    changes = [c for c in qa.get("changes", []) if mine(c)]
+    for c in changes:
+        tag = c.get("ticket") or ", ".join(c.get("tickets") or [])
+        L += ["", f"### {c.get('area', '')}" + (f" ({tag})" if tag and not ticket else ""), "",
+              f"- **Root cause:** {c.get('root_cause') or 'not stated'}", f"- **Fix:** {c.get('fix') or 'not stated'}",
+              f"- **What a user notices:** {c.get('behavior_change') or 'not stated'}"]
+    if not changes:
+        L += ["", "Not stated."]
+
+    head, ran = proof_head(qa)
+    sha = str(b.get("commit", ""))
+    L += ["", "## 2. How it was tested", "", f"- **Commit tested:** {sha[:10] or 'not stated'}"
+          + (f", with {', '.join(b['contains'])}" if len(b.get("contains") or []) > 1 else "")]
+    if pr.get("command"):
+        exit_ = f"exit {head['exit']}" if head.get("exit") else "no recorded run"
+        L += [f"- **Command** ({exit_}, in a clean worktree of the commit):", "", "  ```sh", f"  {pr['command']}", "  ```", ""]
+    L += [f"- **Result:** {pr['suites']}"] if pr.get("suites") else []
+    tools = ", ".join(x for x in [head.get("toolchain", ""), ", ".join(f"{k} {v}" for k, v in (b.get("toolchain") or {}).items())] if x)
+    L.append(f"- **Toolchain:** {tools or 'not stated'}")
+    for r in [r for r in pr.get("repro", []) if mine(r)]:
+        got = ran.get(r.get("command"))
+        L.append(f"- **Repro test:** {r.get('test', '')}: " + (f"base {got[0]}, fix {got[1]}" if got else "no recorded run"))
+    none = pr.get("repro_none") or {}
+    L += [f"- **No repro test for {t['id']}:** {none[t['id']]}" for t in ts if none.get(t["id"])]
+    for x in [x for x in pr.get("techniques", []) if mine(x)]:
+        L.append(f"- **{str(x.get('name', '')).capitalize()} test:** {x.get('target', '')}"
+                 + (f", {x['runs']} runs" if x.get("runs") else "") + f": {x.get('result', '')}")
+    L += [f"- **Skipped tests in `{f}`:** {why}" for f, why in (pr.get("skipped_tests") or {}).items()]
+    L.append(f"- **Tried on:** {b.get('version', '')} {b.get('channel', '')} {ref_text(b)}, {b.get('bundle', '')}")
+    if cases:
+        L += ["", "| Case | What it shows | Result | Evidence |", "|---|---|---|---|"]
+    links = qa.get("links", {})
+    for c in cases:
+        ev = [f"[{n}]({links[k]})" for n, k in [("before", f"{c['id']}-before"), ("screenshots", f"{c['id']}-grid")]
+              + [(f"{PLAT.get(p, p)} video", f"{c['id']}-{p}") for p in plats(qa)] if links.get(k)]
+        covered = set(grid_record(qa, c).get("platforms") or [])
+        for p in plats(qa) if str(c.get("kind", "")).lower() != "machine" else []:
+            v, why = cell(qa, c, p)
+            if not v and p not in covered:
+                ev.append(f"not shown on {PLAT.get(p, p)}" + (f": {why}" if why else ""))
+        ev += [c["covered_by"]] if c.get("covered_by") else []
+        L.append(f"| {c['id']} | {md(c.get('shows'))} | {md(c.get('result'))} | {md('; '.join(ev))} |")
+
+    L += ["", "## 3. Risks", ""]
+    risks = [r for r in qa.get("risks", []) if mine(r)]
+    if risks:
+        L += ["| Risk | Severity | What happens | Mitigation | Evidence |", "|---|---|---|---|---|"]
+        L += ["| " + " | ".join(md(r.get(k)) for k in ("risk", "severity", "what", "mitigation", "evidence")) + " |" for r in risks]
+    else:
+        L.append("None found." if "risks" in qa else "Not stated.")
+    reg = [r for r in qa.get("regression", []) if mine(r)]
+    if reg:
+        L += ["", "Shared code this touches:", ""] + [f"- {r.get('code', '')}: {r.get('effect', '')}" for r in reg]
+    for t in ts:
+        L += [f"- Not in this change: {n.get('item')}" + (f" ({n.get('ticket') or n.get('why')})") for n in t.get("not_fixed", [])]
+
+    L += ["", "## 4. Report and rollout", "",
+          f"- **Report:** {qa['report_url']}" if qa.get("report_url") else "- **Report:** not published"]
+    L += [f"- {x}" for x in rollout_lines(qa)] or ["- Rollout: not stated"]
+    L += [f"- **Ships as:** {b['ships']}"] if b.get("ships") else []
+    L += [f"- **Before release:** {r.get('item')}: {r.get('why')}" for r in qa.get("release_blockers", []) if mine(r)]
+    return "\n".join(L) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -553,6 +675,7 @@ def main():
     s = sub.add_parser("comment"); s.add_argument("qa"); s.add_argument("--ticket"); s.add_argument("--status", default="Ready for Test")
     s.add_argument("--mention", action="append", default=[], help="<user id>:<Name>, e.g. the QA who reported it")
     s.add_argument("--out")
+    s = sub.add_parser("mr"); s.add_argument("qa"); s.add_argument("--ticket"); s.add_argument("--out")
     s = sub.add_parser("links"); s.add_argument("qa"); s.add_argument("--set", action="append", default=[])
     s = sub.add_parser("publish"); s.add_argument("qa"); s.add_argument("--slug", required=True)
     s.add_argument("--visibility", default="domain"); s.add_argument("--status", default="Ready for Test")
@@ -644,9 +767,13 @@ def main():
         raw.setdefault("links", {}).update(dict(x.split("=", 1) for x in a.set))
         json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
         return
-    text = page(qa, a.ticket) if a.cmd == "html" else comment(qa, a.ticket, a.status, a.mention)
-    out = a.out or os.path.join(os.path.dirname(qa["_path"]), ("report" + (f"-{a.ticket}" if a.ticket else "") + ".html")
-                                if a.cmd == "html" else ("comment" + (f"-{a.ticket}" if a.ticket else "") + ".md"))
+    if a.ticket and not tickets_of(qa, a.ticket):
+        sys.exit(f"no ticket {a.ticket} in {a.qa}")
+    text = (page(qa, a.ticket) if a.cmd == "html" else mr(qa, a.ticket) if a.cmd == "mr"
+            else comment(qa, a.ticket, a.status, a.mention))
+    name = {"html": "report", "mr": "mr"}.get(a.cmd, "comment")
+    out = a.out or os.path.join(os.path.dirname(qa["_path"]), name + (f"-{a.ticket}" if a.ticket else "")
+                                + (".html" if a.cmd == "html" else ".md"))
     open(out, "w").write(text)
     print(out)
 

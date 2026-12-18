@@ -17,7 +17,9 @@ reviewer, and records a verdict per commit that merge and ticket hooks can ask a
                                                                        user says it is out; no refilm either way
 
 Stage merge: proof at the SHA, repro red on base for bugs, every case filmed on a release build of the SHA
-or marked "not filmed: <why>". Stage ready: the same cases on a local release build of the SHA, plus the
+or marked "not filmed: <why>", and what a reviewer of the merge request asks for: `changes` (root cause, fix,
+behaviour change), each risk with severity, mitigation and evidence, and no skipped test in a changed test file
+without a reason (`report.py mr` writes the description from them). Stage ready: the same cases on a local release build of the SHA, plus the
 handoff (the 7 questions QA used to ask back); it never waits for an upload. Moving the ticket (check --for
 resolve) needs that ready PASS plus `shipped`: the OTA or binary QA installs is out and is the same build.
 Team rules from ~/.config/wreck-it/config.json, all optional: `evidence: grid` (a screenshot grid per case;
@@ -49,6 +51,15 @@ HASH_COMMENT = (".py", ".rb", ".sh", ".bash", ".yml", ".yaml")
 SYNCTEST = re.compile(r'^\s*(import\s+)?(\w+\s+)?"testing/synctest"', re.M)
 AUTHZ_COUNTS = {"routes": "the number of routes in the matrix",
                 "denied": "the number of forbidden cells asserted as 401/403/404 with no payload"}
+# A test that does not run, or hides the others in its file. The suite stays green, so a reviewer has to be told.
+SKIPPED = re.compile(r"\b(?:it|test|describe|suite|context)(?:\.\w+)*\.(?:skip|skipIf|runIf|todo|fixme|only)\b"
+                     r"|\b(?:xit|xtest|xdescribe|fit|fdescribe)\s*\(|\bpytest\.(?:mark\.)?(?:skip|skipif|xfail)\b"
+                     r"|@(?:unittest\.)?skip(?:If|Unless)?\b|\bself\.skipTest\s*\(|\b[tb]\.Skip(?:f|Now)?\s*\("
+                     r"|@(?:Disabled|Ignore)\b|#\[ignore\b")
+TEST_FILE = re.compile(r"(^|/)(__tests__|tests?|e2e|specs?)/.*\.(?:[cm]?[jt]sx?|py|go|rb|java|kt|swift|rs)$"
+                       r"|[._-](?:test|spec)\.\w+$|(^|/)test_[^/]*\.py$|_test\.(?:go|py|rb)$|Tests?\.(?:java|kt|swift)$")
+SEVERITIES = ("low", "medium", "high")
+TOOLS = ("node", "bun", "npm", "pnpm", "yarn", "deno", "python3", "uv", "go", "cargo", "java", "ruby", "swift")
 PASSES = ("pass", "pass, known risk", "pass after a fix")
 VI = re.compile(r"[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹĂÂĐÊÔƠƯ]")
 NOT_FILMED = re.compile(r"^not filmed\s*[:(—-]\s*\S", re.I)
@@ -539,6 +550,76 @@ def ticket_level_spec(lv, ticket):
     return level_spec(lv, (ticket or {}).get("level")) or {}
 
 
+def changed_test_files(qa):
+    """(test files the diff adds or changes, named from the repo root; why the diff could not be read, or "")."""
+    b, cwd = qa.get("build") or {}, (qa.get("proof") or {}).get("cwd")
+    if not b.get("commit") or not b.get("base"):
+        return [], "build.base and build.commit are needed"
+    try:
+        files = git("diff", "--name-only", "--diff-filter=d", b["base"], b["commit"], cwd=cwd).splitlines()
+    except (Exception, SystemExit):
+        return [], "the diff build.base..build.commit can not be read (proof.cwd)"
+    return [f for f in files if TEST_FILE.search(f)], ""
+
+
+def skipped_tests(qa):
+    """([(file, line, marker)] of each skipped, todo or `only` test in a test file the diff touches; diff error)."""
+    files, err = changed_test_files(qa)
+    cwd, sha, hits = (qa.get("proof") or {}).get("cwd"), (qa.get("build") or {}).get("commit"), []
+    for f in files:
+        r = subprocess.run(["git", "show", f"{sha}:{f}"], cwd=cwd, capture_output=True,
+                           text=True, errors="replace")
+        comment = ("#",) if f.endswith(HASH_COMMENT) else ("//", "/*", "* ")
+        for n, line in enumerate(r.stdout.splitlines(), 1):
+            m = not line.lstrip().startswith(comment) and SKIPPED.search(line)
+            if m:
+                hits.append((f, n, m.group(0).strip(" (")))
+    return hits, err
+
+
+def check_review_pack(qa, out):
+    """What the reviewer of the merge request asks for: why it broke, what changed, what a user notices, and
+    for each risk how bad it is, what limits it and which test shows that."""
+    changes = qa.get("changes")
+    if not isinstance(changes, list) or not changes:
+        out.append("changes missing: one entry per change group with area, root_cause, fix and behavior_change "
+                   "(what a user notices, or 'none: <why>')")
+        changes = []
+    changes = [c if isinstance(c, dict) else {} for c in changes]
+    for i, c in enumerate(changes, 1):
+        for k in ("area", "root_cause", "fix", "behavior_change"):
+            if not str(c.get(k) or "").strip():
+                out.append(f"changes[{i}] {c.get('area', '')}: '{k}' missing".replace(" :", ":"))
+    tags = [([c["ticket"]] if c.get("ticket") else []) + list(c.get("tickets") or []) for c in changes]
+    for t in qa.get("tickets", []) if changes else []:
+        if not any(not x or t["id"] in x for x in tags):
+            out.append(f"{t['id']}: no entry in changes covers it")
+    risks = qa.get("risks")
+    if not isinstance(risks, list):
+        out.append("'risks' missing (an empty list says you looked)")
+        risks = []
+    for r in risks:
+        r = r if isinstance(r, dict) else {"risk": str(r)}
+        name = str(r.get("risk") or "?")[:50]
+        if str(r.get("severity") or "").lower() not in SEVERITIES:
+            out.append(f"risk '{name}': severity must be {', '.join(SEVERITIES[:-1])} or {SEVERITIES[-1]}")
+        for k in ("mitigation", "evidence"):
+            if not str(r.get(k) or "").strip():
+                out.append(f"risk '{name}': '{k}' missing"
+                           + (" (the test, case or run that shows it, or 'none: <why>')" if k == "evidence" else ""))
+    reasons = (qa.get("proof") or {}).get("skipped_tests") or {}
+    if not isinstance(reasons, dict):
+        out.append("proof.skipped_tests must map a test file to why its tests are skipped")
+        reasons = {}
+    hits, err = skipped_tests(qa)
+    if err:
+        out.append(f"skipped tests not checked: {err}")
+    for f in dict.fromkeys(h[0] for h in hits):
+        if not str(reasons.get(f) or "").strip():
+            at = ", ".join(f"line {n} {m}" for g, n, m in hits if g == f)
+            out.append(f"{f} has a test that does not run ({at}): run it, or give proof.skipped_tests['{f}'] a reason")
+
+
 def is_machine_only(qa):
     """True when every ticket names a level with machine_only=true (e.g. fast/chore: lint, docs, pure logic)."""
     lv = levels()
@@ -851,7 +932,10 @@ def next_steps(qa, out, stage):
                 if evidence_mode() == "grid" else "film")
         steps.append(f"verifier(s), one per area: {what}: {len(left)} case(s): {' '.join(left)}; "
                      f"Machine cases take their result from proof.log")
+    if any(x.startswith(("changes", "risk ")) or "in changes covers" in x or "does not run (" in x for x in out):
+        steps.append("writer: fill changes[] and each risk's severity, mitigation and evidence; run or explain skipped tests")
     steps.append("verifier: `verdict.py record qa.json --stage ready` (one PASS settles both merge and ready)")
+    steps.append("merge request description: `report.py mr qa.json [--ticket X]`")
     steps.append("after PASS ready: report.py html/comment (drafts), then " + publish_step(b))
     steps.append("after `shipped`: report.py publish, post the comment, move the ticket")
     return steps
@@ -972,7 +1056,7 @@ def check_handoff(qa, out):
             for k in ("id", "steps", "expected", "why"):
                 if not h.get(k):
                     out.append(f"hand test {h.get('id', '?')}: '{k}' missing")
-    for k in ("side_defects", "questions", "dependencies", "risks"):
+    for k in ("side_defects", "questions", "dependencies"):
         if k not in qa:
             out.append(f"'{k}' missing (an empty list says you looked)")
     if (qa.get("language") or config().get("language") or "en") == "en":
@@ -1011,6 +1095,7 @@ def run_checks(qa, stage):
     check_proof(qa, out)
     check_budget(qa, out)
     check_cases(qa, out, stage)
+    check_review_pack(qa, out)
     if stage == "ready":
         check_handoff(qa, out)
         check_levels(qa, out)
@@ -1299,6 +1384,21 @@ def skill_version():
         return "?"
 
 
+def toolchain(commands, run):
+    """"node v22.1.0, bun 1.4.5": versions of the tools the commands name, asked where the tests run. node is
+    always asked: the package managers hand the tests to it."""
+    words = set(re.findall(r"[\w.-]+", " ".join(c or "" for c in commands)))
+    words |= {"bun"} if "bunx" in words else set()
+    words |= {"node"} if words & {"bun", "npm", "npx", "pnpm", "yarn"} else set()
+    got = []
+    for t in (t for t in TOOLS if t in words):
+        rc, out = run(f"{t} version" if t == "go" else f"{t} --version")
+        m = not rc and re.search(r"v?\d+\.\d+[\w.+-]*", out)
+        if m:
+            got.append(f"{t} {m.group(0)}")
+    return ", ".join(got)
+
+
 def prove(qa, pr, log):
     cwd = pr.get("cwd") or os.getcwd()
     top = git("rev-parse", "--show-toplevel", cwd=cwd)
@@ -1343,6 +1443,7 @@ def prove(qa, pr, log):
                 sys.exit(f"{log}: proof.setup exited {sc} in the worktree of {sha[:10]}")
             wt.keep_setup()
         wt.reset()
+        tools = toolchain([pr.get("setup", ""), pr["command"]] + [x.get("command", "") for x in pr.get("repro", [])], run)
         rc, out = run(pr["command"])
         lines, rep_ok = repro_on_base(qa, pr, wt, rel_cwd, run)
     finally:
@@ -1350,7 +1451,7 @@ def prove(qa, pr, log):
     with open(log, "w") as f:
         f.write(f"sha={sha}\nexit={rc}\nisolated=worktree\nwreckit={skill_version()}\nseconds={time.time() - t:.0f}\n"
                 f"proved_at={time.time():.0f}\n"
-                f"cloned={','.join(wt.cloned)}\ncommand={pr['command']}\n" +
+                f"cloned={','.join(wt.cloned)}\ntoolchain={tools}\ncommand={pr['command']}\n" +
                 "".join(l for l in lines if l.startswith("repro\t")) + setup +
                 f"---- output\n{out}\n" + "".join(l for l in lines if not l.startswith("repro\t")))
     print(f"{log}: exit {rc} at {sha[:10]} ({time.time() - t:.0f}s, isolated worktree)" +

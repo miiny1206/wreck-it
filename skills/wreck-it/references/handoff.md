@@ -34,3 +34,9 @@ machine checks; hand tests; questions for QA; one italic footer for developers (
 proof). Review findings, dependencies, signing, risks, release blockers, not-fixed items and questions for
 anyone else are on the report page, never in the comment. In a batch, each ticket's comment holds only
 its items (tag questions, risks and hand tests with `ticket`, dependencies and side defects with `for`).
+
+**The merge request.** `report.py mr qa.json [--ticket X]` writes its description for the reviewer, who does read
+code: (1) per change group the root cause, the fix and what a user notices; (2) commands with their result,
+toolchain versions, repro on base and on the fix, the build and store it was tried on, the cases with links;
+(3) each risk with severity, mitigation and evidence; (4) the report link and the rollout. What `qa.json` does
+not say is printed as "not stated". In a batch with one branch per ticket, run it once per ticket.

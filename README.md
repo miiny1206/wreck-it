@@ -15,7 +15,8 @@ services and third-party integrations.
 | Handoff | Scope fixed / not fixed, build, platforms, side defects with tickets, questions with owners, setup, hand tests, dependencies | `qa.json`, checked by `verdict.py`, rendered by `report.py` |
 
 Small change: one ticket comment with the clips playing inline. Large change: a report page plus a short
-comment.
+comment. `report.py mr` writes the merge request description for the reviewer from the same file: what changed
+and why, how it was tested, risks with their evidence, the report and the rollout.
 
 v1 asked agents to fill long test tables and review each other. In practice the tables grew to hundreds
 of rows, one gate in five was waived, and QA still asked back before testing, about the handoff rather

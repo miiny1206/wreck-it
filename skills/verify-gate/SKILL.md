@@ -10,7 +10,7 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 
 | Gate | What `verdict.py record --stage …` requires |
 |---|---|
-| `merge` | `proof.log` from `verdict.py prove` (a throwaway worktree of the commit, never your tree), exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every UI case evidenced by `grid.py` or `film.py` (`--build` naming the commit, made after the commit and after the passing `prove`) or `not filmed: <why>`; a Smoke case — **unless every ticket uses a `machine_only: true` level** (e.g. `fast`), which requires only machine proof and passes when the diff does not escalate to `levels.diff_needs` |
+| `merge` | `proof.log` from `verdict.py prove` (a throwaway worktree of the commit, never your tree), exit 0; each bug's repro run by `prove` itself, red on base and green on head (read from the log, not from qa.json); a machine technique (or a reason for none) per ticket; every UI case evidenced by `grid.py` or `film.py` (`--build` naming the commit, made after the commit and after the passing `prove`) or `not filmed: <why>`; `changes` (area, root cause, fix, what a user notices) covering every ticket; each risk with severity, mitigation and evidence; a reason in `proof.skipped_tests` for a skipped, todo or `only` test in a changed test file; a Smoke case — **unless every ticket uses a `machine_only: true` level** (e.g. `fast`), which requires only machine proof and passes when the diff does not escalate to `levels.diff_needs` |
 | `ready` | all of the above on a local release build of the commit made like QA's (`build.same_as`: env, runtime, release config; it never waits for an upload), or, with `ota_first`, on the OTA already out (`shipped` before the record, `build.ref` its id); `build.ships` (ota, binary, deploy, none) agreeing with the diff and the runtime fingerprint (fingerprint can be skipped on pure-JS diffs when `fingerprint.skip_js_only: true`), plus the handoff: scope fixed / not fixed, build (version, channel, bundle, commit), platforms, side defects with ticket ids, questions with owners, setup, hand tests with why, dependencies with status, text in the configured language. With team rules: each ticket's check level and checklist, a grid or a clip with `video_reason` per case, clips within `video_max_seconds`, at most `ready_limit.max` tickets waiting for QA. **A single `ready` PASS settles both `merge` and `ready`** — no separate `merge` round needed |
 | move the ticket | the ready PASS plus `verdict.py shipped`: artifact_check on the OTA or binary QA installs, or the user's own words that it is up. No refilm. With `ota_first` the OTA was recorded before the PASS, so the ticket moves at once |
 
@@ -58,7 +58,8 @@ the build, smoke and watchers.
 
 ## 4. Act on the verdict
 
-- `PASS`: merge (with `sha=` pinned). For the ticket: `record` prints the publish step. OTA: publish if
+- `PASS`: put `report.py mr qa.json [--ticket X]` in the merge request description (what changed and why, how it was
+  tested, risks, report link and rollout), then merge (with `sha=` pinned). For the ticket: `record` prints the publish step. OTA: publish if
   the user said so, else ask. New binary: tell the user what to build and stop; nothing else waits on
   it. Once it is out, `verdict.py shipped`, then post the comment from `report.py` and move the ticket.
 - `ISSUES`: the writer fixes, adds a test that fails without the fix, pushes; the verifier reruns
