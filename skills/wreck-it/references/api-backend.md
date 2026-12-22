@@ -23,7 +23,7 @@
 - For every write endpoint, check the side effects, not just the status code.
 - Automated: write the checks as tests in the service's own suite, or an HTTP test project
   (Playwright `request` fixture, Vitest + fetch) when the service has none; same stability
-  pass (SKILL.md step 6b).
+  pass (`hunt.md` step 6b).
 
 ## Implicit oracles
 

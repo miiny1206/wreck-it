@@ -2,7 +2,7 @@
 
 Each entry is a shape of bug that really happened. When modelling a change, ask whether each pattern could
 apply; if so, add its "Catch with" variation or invariant to the plan. Append new entries at the bottom after
-each debrief (step 10 of SKILL.md). Entries marked "test side" are bugs in the harness, not the product.
+each debrief (`hunt.md` step 10). Entries marked "test side" are bugs in the harness, not the product.
 
 Format:
 

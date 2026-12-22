@@ -22,8 +22,9 @@
   machine is under its limits (default 2 emulators, 2 simulators, 1 build, 30% RAM free; override in
   `~/.config/device-slot`). Shut your own devices down when done. Six AVDs plus builds on a 32 GB machine once
   ended in a kernel panic. Put this line in every verifier brief. Run device work on a machine nobody types on.
-- TC rows: drive the device with your device tool (agent-device, Maestro, Appium, Detox), one recording per row
-  per platform. Write automated e2e tests only for the Repro row and the app smoke.
+- TC rows: drive the device with your device tool (agent-device, Maestro, Appium, Detox) and show each row as
+  SKILL.md Step 2 says: a grid, or a clip for an interaction. Write automated e2e tests only for the Repro row
+  and the app smoke.
 - Automated tests keep their evidence: the runner's trace (steps, screen at failure, screenshot) is the evidence
   file. Read the trace's screen dump rather than eyeballing screenshots.
 - Keep the e2e harness for an app in one place and pin its tool versions the same on every machine that runs it.
@@ -46,7 +47,7 @@
 
 Most mobile integration bugs show only on the wire: a missing argument becomes `$undefined` in a payload, a wrong
 key is dropped, a 4xx is swallowed. Watch the real request from the device for every integration charter, with an
-intercepting proxy (mitmproxy, Proxyman, Charles, Rockxy; `scripts/rockxy.py` wraps Rockxy's MCP server).
+intercepting proxy (mitmproxy, Proxyman, Charles, Rockxy).
 
 Setup, once per machine and device:
 1. Start the proxy and enable TLS decryption only for the hosts under test (plus analytics SDK hosts).

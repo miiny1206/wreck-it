@@ -16,7 +16,7 @@ opinion: `V=~/.claude/skills/verify-gate/scripts/verdict.py`.
 
 ## Tiers (pick the lightest level that matches the diff)
 
-- **Machine-only (`machine_only: true`, `fresh_verifier: false`, e.g. `fast`)**: lint, docs, tests, refactors, or pure-logic changes with no UI impact and no QA handoff. Machine proof only (`verdict.py prove` or CI); no device evidence, no Smoke, no separate verifier. Automatically blocked if the diff touches native, dependency, or `large_paths` files.
+- **Machine-only (`machine_only: true`, `fresh_verifier: false`, e.g. `fast`)**: lint, docs, tests, refactors, or pure-logic changes with no UI impact and no QA handoff. Machine proof only (`verdict.py prove`); no device evidence, no Smoke, no separate verifier. Automatically blocked if the diff touches native, dependency, or `large_paths` files.
 - **Light (`platforms: 1`, `fresh_verifier: false`, e.g. `small`)**: single-screen copy, color, spacing, or icon tweak. Machine proof + 1-platform screenshot grid + design check; one `record --stage ready` pass settles both merge and ready; no separate verifier needed.
 - **Full (`medium`, `reopen`, `large`)**: logic flows, QA handoffs, or native/SDK/auth/payment/storage/push changes. Fresh verifier subagent, all configured platforms, full checklist, and handoff.
 

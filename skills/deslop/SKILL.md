@@ -22,4 +22,4 @@ Check the diff against the base branch and remove AI-generated slop introduced i
 - Keep behavior unchanged unless fixing a clear bug.
 - Prefer minimal, focused edits over broad rewrites.
 - Rerun the tests that cover the changed files afterwards.
-- Keep the final summary concise (1-3 sentences).
+- End with a short summary of what you changed.

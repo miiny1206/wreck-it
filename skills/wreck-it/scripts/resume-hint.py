@@ -31,8 +31,8 @@ def repo_name(cwd: str) -> str:
 def progress_block(lines: list[str]) -> list[str]:
     out, inside = [], False
     for line in lines:
-        if line.startswith("## "):
-            inside = line.strip() == "## Progress"
+        if line.startswith("#"):
+            inside = line.strip().lstrip("#").strip() == "Progress"
             continue
         if inside and line.strip():
             out.append(line.rstrip())
@@ -85,8 +85,8 @@ def main() -> None:
 
     print(
         "[wreck-it] Unfinished test session(s) for this repo. Context was just "
-        "compacted: qa.json (or plan.md for older sessions) is the source of truth, not the summary. "
-        "Before any further testing, follow the 'Resuming' section of the wreck-it skill.\n"
+        "compacted: qa.json (or plan.md for a hunt) is the source of truth, not the summary. "
+        "Before any further testing, follow 'Resuming' in the wreck-it skill's references/batch.md.\n"
     )
     print("\n\n".join(reports))
 

@@ -149,4 +149,4 @@ endurance runs can find bugs nobody wrote a test for.
   same request twice without a user action, a blank page from one failing widget (`web.md`).
 - **API**: a 5xx, a stack in a body or an unhandled exception in the log, a timeout, a job that
   never finishes, a response that breaks its own schema (`api-backend.md`).
-- **Any test**: a test that passes 9 times in 10 (SKILL.md step 6b).
+- **Any test**: a test that passes 9 times in 10 (`hunt.md` step 6b).

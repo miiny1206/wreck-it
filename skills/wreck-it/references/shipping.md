@@ -13,7 +13,7 @@ The build otherwise: a local release build of the exact commit, made the way the
 source, release config, the runtime QA's binary has). It counts for merge **and** for Ready for Test:
 the run never waits for an upload, so it does not stall overnight. Record it in `build.same_as` (`env`,
 `runtime`, `config`). Build with the same env source as CI (its env vault, not only the checked-in env
-files), and prove it before the first clip: `$S/env_compare.py <env the local build used> cmd:<CI's env
+files), and prove it before the first clip: `python3 $S/env_compare.py <env the local build used> cmd:<CI's env
 pull>` must print SAME; put that line in `same_as.env_compare` (the gate requires it). A feature flag the
 bundler compiles into the JS leaves no trace build_compare can read; one such flag once cost two rounds
 of clips. Its version screen is the first thing in the first clip. If the local build has OTA on, its

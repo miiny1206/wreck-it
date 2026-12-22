@@ -5,7 +5,8 @@
 Grid pages always go to the publisher (a tracker downloads an attached .html instead of showing it); the
 case row links them, opened in a new tab.
 
-- **Small** (at most 5 cases, at most 1 hand test, one ticket, no reviews or release blockers): no page.
+- **Small** (at most 5 cases, at most 1 hand test, at most 2 `bugs_found`, one ticket, no reviews or release
+  blockers): no page.
   The clips and stills are attached to the ticket (`--attach`), and each one is alone in its table cell, so it
   plays inline in the comment; with `"comment_clips": "link"` in `config.json` each clip is instead a link that
   opens the video in a new tab. The comment is the whole handoff.

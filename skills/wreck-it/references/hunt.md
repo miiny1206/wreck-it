@@ -1,6 +1,6 @@
 # Hunt mode: whole app, release or service
 
-Loaded only for a hunt (crash hunt, release sweep, "find bugs in X"), not for a ticket. A ticket uses the three outputs in SKILL.md. What a hunt finds still ends as cases in qa.json: each bug gets a repro test and a clip.
+Loaded only for a hunt (crash hunt, release sweep, "find bugs in X"), not for a ticket. A ticket uses the three outputs in SKILL.md. What a hunt finds still ends as cases in qa.json: each bug gets a repro test and a grid, or a clip when the bug is in an interaction.
 
 ### The evidence rule: integration and mutation, every charter
 
@@ -30,7 +30,7 @@ turns it green hides both the flake and any real intermittent bug behind it.
   verified". Never substitute a mock and call it covered.
 - Automated tests only where they pay back: the Repro row (it reruns as a regression) and the app
   smoke where the app already has an e2e suite. Run the mutation against those tests: the test
-  itself must go red. Other TC rows are runs with video, not tests. Find where tests live before
+  itself must go red. Other TC rows are runs with a grid or clip, not tests. Find where tests live before
   writing any: a `playwright.config.*`, a Maestro or Detox folder, an `e2e/` or `tests/` directory,
   or a separate e2e project next to the repo (mobile: `mobile.md`). Follow its conventions; create
   a new project only when none exists, and say so in `plan.md`.
@@ -39,8 +39,8 @@ turns it green hides both the flake and any real intermittent bug behind it.
   rerun like any test. "Needs someone to log in" is not a reason to skip a live check.
 - Plan and judge every run here. A test runner's own docs or skill are the tool manual: how to
   install, drive and debug it.
-- Mobile TC rows run through a device tool (agent-device, Maestro or similar). Each row gets one
-  recording per platform at the SHA. The Repro row and the app smoke are also tests in the app's
+- Mobile TC rows run through a device tool (agent-device, Maestro or similar). Each row gets a grid, or a
+  clip for an interaction, per platform at the SHA. The Repro row and the app smoke are also tests in the app's
   e2e suite (`mobile.md`), so Regression can rerun them. Web rows run in the browser with a
   recording, or as Playwright tests when the project has a suite. A shell-script-only check is not
   evidence: nothing can rerun it and nobody can watch it.
@@ -219,8 +219,9 @@ line for each obvious candidate you skip, with why.
 | a whole app before release | all the default app charters (step 4) + seeded monkey and soak + P7 network chaos + P5 baselines + perf and motion |
 | a backend under load or with jobs | load test, idempotency (same request twice), P6 for retries and timeouts, P9 against the old version |
 
-The nine procedures: P1 fuzz, P2 property, P3 mutation, P4 contract, P5 golden master or snapshot,
-P6 deterministic simulation, P7 chaos or fault injection, P8 metamorphic, P9 shadow. Extras:
+The procedures: P1 fuzz, P2 property, P3 mutation, P4 contract, P5 golden master or snapshot,
+P6 deterministic simulation, P7 chaos or fault injection, P8 metamorphic, P9 shadow,
+P10 differential, P11 authz matrix. Extras:
 exploratory tours and attacks (Whittaker), seeded monkey and soak, accessibility rules,
 LLM-written tests kept only when they kill a mutant or find a bug. Generative runs are seeded.
 Every failure is shrunk, recorded with its seed, filed as `B#` and kept as a fixed regression case.

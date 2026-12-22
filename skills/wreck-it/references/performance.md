@@ -23,7 +23,7 @@ request.
 
 Clear the proxy session, run one flow (launch, open a product, add to cart), then count the
 requests per host and read their sizes. With mitmproxy: `mitmdump -r flows.mitm -n --flow-detail 0`
-and count by host; with Rockxy: `scripts/rockxy.py clear_session`, then `filter_flows '{"host":"<host>"}'`.
+and count by host.
 
 Count per flow and per host, base vs change. Batched SDKs (marketing, Segment) flush late:
 wait for the flush or end with a sentinel event before counting. Leave the app in the

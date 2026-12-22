@@ -6,7 +6,7 @@ every one, shrink a failure to the smallest case that still fails, or check whet
 would notice a bug at all. They find what the model forgot. The integration run (evidence rule)
 still verifies the feature on the real system.
 
-Pick by kind of target (SKILL.md step 3), not all of them every time. Background and numbers:
+Pick by kind of target (`hunt.md` step 3), not all of them every time. Background and numbers:
 `sources.md`.
 
 | # | Procedure | Who writes the cases | Catches | Effort |
@@ -111,7 +111,7 @@ them out; swarm runs do (Groce et al., ISSTA 2012).
 
 Two levels, both required where they apply:
 
-- **Oracle mutation by hand** (SKILL.md step 6), for every charter: checks the integration
+- **Oracle mutation by hand** (`hunt.md` step 6), for every charter: checks the integration
   oracles on the real system.
 - **Stryker** for pure modules in scope: checks the unit / property suite.
 
@@ -287,7 +287,7 @@ undocumented route is where the hole is.
 
 ## Stability (flake) runs
 
-SKILL.md step 6b. The same tests on unchanged code, retries off, many times, shuffled and in
+`hunt.md` step 6b. The same tests on unchanged code, retries off, many times, shuffled and in
 parallel. Checked against Playwright 1.64 and Vitest 4.1; check the flags for other versions.
 
 ```bash
