@@ -822,9 +822,15 @@ def check_levels(qa, out):
         for k in want:
             v = str(got.get(k, "")).strip()
             if not v:
-                out.append(f"{t['id']}: checklist '{k}' ({items.get(k, '')}) missing: 'pass: <case id>' or 'n/a: <why>'")
+                out.append(f"{t['id']}: checklist '{k}' ({items.get(k, '')}) missing: 'pass: <case id>', 'hand: <hand test id>' or 'n/a: <why>'")
             elif re.match(r"(?i)^n/?a\s*[:(—-]\s*\S", v):
-                continue
+                todo = set(re.split(r"[\s,;:()]+", v)) & hand_ids
+                if todo:
+                    out.append(f"{t['id']}: checklist '{k}' says n/a, but a person still has to do it: write "
+                               f"'hand: {', '.join(sorted(todo))}'")
+            elif re.match(r"(?i)^hand\s*:", v):
+                if not set(re.split(r"[\s,;:()]+", v[4:])) & hand_ids:
+                    out.append(f"{t['id']}: checklist '{k}' says hand but names no hand test (qa.hand_tests)")
             elif re.match(r"(?i)^pass\b", v):
                 if k in by_hand and not set(re.split(r"[\s,;:()]+", v[4:])) & hand_ids:
                     out.append(f"{t['id']}: checklist '{k}' is checked by hand: name the hand test QA runs "
@@ -833,7 +839,7 @@ def check_levels(qa, out):
                     out.append(f"{t['id']}: checklist '{k}' says pass but names no case or hand test of this run "
                                f"(pass: <case id>)")
             else:
-                out.append(f"{t['id']}: checklist '{k}' is '{v[:40]}': write 'pass: <case id>' or 'n/a: <why>'")
+                out.append(f"{t['id']}: checklist '{k}' is '{v[:40]}': write 'pass: <case id>', 'hand: <hand test id>' or 'n/a: <why>'")
         for k in got:
             if k not in items:
                 out.append(f"{t['id']}: checklist item '{k}' is not one of {', '.join(items)}")
@@ -918,7 +924,8 @@ def next_steps(qa, out, stage):
     same = b.get("same_as") or {}
     if b.get("channel") == "local" and not str(same.get("env_compare", "")).upper().startswith("SAME"):
         steps.append("writer: env_compare.py <local env> cmd:<CI env pull> must print SAME before any clip")
-    if b.get("channel") == "local" and str(same.get("compare", "")).upper() != "SAME":
+    # Nothing to compare with while QA has no build yet; `shipped` checks that one.
+    if b.get("channel") == "local" and (same.get("compare") or b.get("ref")) and str(same.get("compare", "")).upper() != "SAME":
         steps.append("writer: build_compare.py <QA artifact> <local release build> must print SAME before any clip")
     split = batch_split(qa)
     if split:
@@ -931,7 +938,7 @@ def next_steps(qa, out, stage):
                      " to QA's channel; `verdict.py shipped qa.json -- ota --url <manifest> --runtime <rt> --platform <p> "
                      "--channel <ch>`; build.channel ota, build.ref the update id; the evidence is shot on it")
     if any("level" in x or "checklist" in x for x in out):
-        steps.append("writer: set tickets[].level and answer its checklist (pass: <case id> or n/a: <why>)")
+        steps.append("writer: set tickets[].level and answer its checklist (pass: <case id>, hand: <hand test id> or n/a: <why>)")
     if not (qa.get("doctor") or {}).get("at") and any(c.get("needs") for c in qa.get("cases", [])):
         steps.append("verifier: `doctor.py qa.json --write`: can this setup run every case? What it can not goes to a person now")
     left = [c.get("id") for c in qa.get("cases", []) if c.get("kind") != "Machine"

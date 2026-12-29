@@ -19,6 +19,7 @@ platform has a video and why the other one does not.
 """
 import argparse
 import base64
+import glob
 import hashlib
 import html
 import json
@@ -43,6 +44,32 @@ def ref_text(b):
     """build.ref for people: a string as it is, a per-platform object as "ios <id>, android <id>"."""
     r = b.get("ref", "")
     return ", ".join(f"{k} {v}" for k, v in r.items()) if isinstance(r, dict) else str(r or "")
+
+
+
+def build_text(b):
+    """The build in words: version, channel and what names it (the update or build QA installs, else the commit)."""
+    name = ref_text(b) or (f"commit {str(b['commit'])[:10]}" if b.get("commit") else "")
+    inside = " ".join(x for x in [str(b.get("channel") or ""), name] if x)
+    return f"{b.get('version', '')} ({inside})" if inside else str(b.get("version", ""))
+
+
+def gate_status(qa):
+    """How the comment opens: "Ready for Test" only when the gate's last ready record of this run passed."""
+    d = os.path.expanduser(os.environ.get("WRECKIT_VERDICTS", "~/.claude/verdicts"))
+    sha, last = str((qa.get("build") or {}).get("commit") or ""), None
+    for f in glob.glob(os.path.join(d, glob.escape(sha) + "*.json")) if len(sha) >= 7 else []:
+        try:
+            e = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        for r in [e] + e.get("history", [])[::-1]:
+            if os.path.realpath(r.get("qa", "")) == os.path.realpath(qa["_path"]) and (
+                    r.get("stage") in ("ready", "release") or r.get("verdict") == "WAIVED"):
+                last = r
+                break
+    return "Ready for Test" if last and last.get("verdict") in ("PASS", "WAIVED") else "Draft, not ready for test yet"
+
 
 def _kit_url():
     """html-kit base URL: $WRECKIT_KIT_URL, else "kit_url" in ~/.config/wreck-it/config.json."""
@@ -83,8 +110,11 @@ def level_label(level):
     return spec.get("label") or str(level).capitalize()
 
 
-def checklist_lines(t):
-    """Each checklist answer in screen words: '<item>: ✅ (C2)' or '<item>: N/A (why)'."""
+def checklist_lines(qa, t, short=False):
+    """Each checklist answer in screen words: '<item>: ✅ (C2)', '<item>: by hand (HT-1)' for what a person still has
+    to do, or '<item>: N/A (why)'. `short` counts the N/A items instead: their reasons are in the report."""
+    hands = {str(h.get("id")) for h in (qa.get("qa") or {}).get("hand_tests") or []}
+    none = 0
     items = _levels().get("items", {})
     out = []
     for k, v in (t.get("checklist") or {}).items():
@@ -92,10 +122,16 @@ def checklist_lines(t):
         label = items.get(k, k)
         m = re.match(r"(?i)^n/?a\s*[:(—-]\s*(.*?)\)?$", v)
         if m:
-            out.append(f"{label}: N/A ({m.group(1)})")
+            none += 1
+            if not short:
+                out.append(f"{label}: N/A ({m.group(1)})")
         else:
-            rest = re.sub(r"(?i)^pass\s*[:—-]?\s*", "", v)
-            out.append(f"{label}: ✅" + (f" ({rest})" if rest else ""))
+            rest = re.sub(r"(?i)^(pass|hand)\s*[:—-]?\s*", "", v)
+            words = set(re.split(r"[\s,;:()]+", rest))
+            mark = "by hand" if v.lower().startswith("hand") or words & hands else "✅"
+            out.append(f"{label}: {mark}" + (f" ({rest})" if rest else ""))
+    if short and none:
+        out.append(f"{none} more do{'es' if none == 1 else ''} not apply, reasons in the report")
     return out
 
 
@@ -656,7 +692,7 @@ def page(qa, ticket=None):
     # ---- QA
     hts = [h for h in q.get("hand_tests", []) if mine(h)]
     a_ = []
-    facts = [("Build", b.get("qa_build") or f"{b.get('version', '')} ({b.get('channel', '')} {ref_text(b)})"),
+    facts = [("Build", b.get("qa_build") or build_text(b)),
              ("App", b.get("bundle", "")), ("Commit", str(b.get("commit", ""))[:10]),
              ("In this build", ", ".join(b.get("contains") or [])), ("Not in it", ", ".join(b.get("missing") or []))]
     a_.append(part("The build", table(["What", "Value"], [[E(k), E(v)] for k, v in facts if v])
@@ -685,7 +721,7 @@ def page(qa, ticket=None):
         rows += [[E(t["id"]), chip_("Not in this change", "warning"), E(n.get("item", "") + (f", in {n['ticket']}" if n.get("ticket") else f": {n.get('why', '')}"))]
                  for n in t.get("not_fixed") or []]
     c_.append(part("Scope", table(["Ticket", "Status", "Item"], rows) if rows else ""))
-    crow = [[E(t["id"]), E(level_label(t["level"])) if t.get("level") else "Not set", "<br>".join(E(x) for x in checklist_lines(t)) or "None"]
+    crow = [[E(t["id"]), E(level_label(t["level"])) if t.get("level") else "Not set", "<br>".join(E(x) for x in checklist_lines(qa, t)) or "None"]
             for t in ts if t.get("level") or t.get("checklist")]
     c_.append(part("Check level and checklist", table(["Ticket", "Level", "Checklist"], crow) if crow else ""))
 
@@ -732,11 +768,13 @@ def proof_line(qa, mine):
     red, listed = repro_state(qa, mine)
     if listed:
         bits.append(f"{listed} repro test{'s' if listed != 1 else ''}" + (" red before the fix, green after" if red == listed else ""))
+    killed, total, _ = mutants(qa)
     for n, e in by_technique(qa, mine).items():
+        if n == "mutation" and total:
+            continue  # said below, with how many were killed
         name, _, unit = tech(n)
         name = name[0].lower() + name[1:]
         bits.append(name + (f" ({e['runs']:,} {unit})" if e["runs"] > 1 else ""))
-    killed, total, _ = mutants(qa)
     if total:
         bits.append(f"mutation test ({killed} of {total} mutants killed)")
     if (qa.get("proof") or {}).get("suites"):
@@ -790,13 +828,14 @@ def evidence_cell(qa, c):
 CORE = ("repro", "edge", "qa", "task", "feature")
 
 
-def comment(qa, ticket=None, status="Ready for Test", mentions=()):
+def comment(qa, ticket=None, status=None, mentions=()):
     """What a reader without context gets on the ticket, in the order they ask: who wanted what, what was wrong and
     what is there now, what QA does, the evidence, the risks, cause and fix. Tables, one line per row. With a report
     page, regression and smoke cases and everything for developers stay there."""
     ts, cases, mine = tickets_of(qa, ticket), cases_of(qa, ticket), for_ticket(ticket)
     b, q = qa.get("build", {}), qa.get("qa", {})
     report = qa.get("report_url")
+    status = status or gate_status(qa)
     one = ts[0] if len(ts) == 1 else None
     hts = [h for h in q.get("hand_tests", []) if mine(h)]
     say = lambda v: ", ".join(v) if isinstance(v, list) else str(v or "")
@@ -825,7 +864,7 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
     videos = any(cell(qa, c, p)[0] for c in shown for p in plats(qa))
     look = ("Look at the screenshots and videos" if grids and videos else "Look at the screenshots" if grids else "Watch the videos")
     ids = ", ".join(h["id"] for h in hts)
-    f = [("Build", b["qa_build"] if b.get("qa_build") else f"{b.get('version', '')} ({b.get('channel', '')} {ref_text(b)})"),
+    f = [("Build", b.get("qa_build") or build_text(b)),
          ("What to do", f"{look}, then test {ids} by hand" if hts else f"{look}. Nothing to test by hand"),
          ("Before you start", "; ".join(setup_of(q, mine)))]
     if one:
@@ -839,7 +878,7 @@ def comment(qa, ticket=None, status="Ready for Test", mentions=()):
         figma = str(t.get("figma", ""))
         f.append((f"Design{tag}", f'<a href="{html.escape(figma, quote=True)}" target="_blank" rel="noopener">Figma</a>'
                   if figma.startswith("http") else ""))
-        lines = checklist_lines(t)
+        lines = checklist_lines(qa, t, short=bool(report))
         f.append((f"Check level{tag}", ". ".join(x for x in [level_label(t["level"]) if t.get("level") else "", "; ".join(lines)] if x)))
     L += [""] + md_table(["For QA", "Details"], [[k, v] for k, v in f if v.strip()])
     if hts:
@@ -909,6 +948,8 @@ def rewrite(text, limit=45):
         out.append(f"{len(lines)} lines, at most {limit}: move cases or details to the report")
     for l in lines:
         plain = re.sub(r"<[^>]+>|\]\([^)]*\)|https?://\S+", " ", l)
+        if l.startswith("| Check level"):
+            continue  # this script wrote the cell from the team's own item names
         for i, c in enumerate(plain.strip("| ").split("|")):
             c = c.strip()
             if len(c.split()) > 40:
@@ -998,7 +1039,7 @@ def mr(qa, ticket=None):
         L.append(f"- **{str(x.get('name', '')).capitalize()} test:** {x.get('target', '')}"
                  + (f", {x['runs']} runs" if x.get("runs") else "") + f": {x.get('result', '')}")
     L += [f"- **Skipped tests in `{f}`:** {why}" for f, why in (pr.get("skipped_tests") or {}).items()]
-    L.append(f"- **Tried on:** {b.get('version', '')} {b.get('channel', '')} {ref_text(b)}, {b.get('bundle', '')}")
+    L.append(f"- **Tried on:** {build_text(b)}, {b.get('bundle', '')}")
     if cases:
         L += ["", "| Case | What it shows | Result | Evidence |", "|---|---|---|---|"]
     links = qa.get("links", {})
@@ -1056,13 +1097,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("html"); s.add_argument("qa"); s.add_argument("--ticket"); s.add_argument("--out")
-    s = sub.add_parser("comment"); s.add_argument("qa"); s.add_argument("--ticket"); s.add_argument("--status", default="Ready for Test")
+    s = sub.add_parser("comment"); s.add_argument("qa"); s.add_argument("--ticket"); s.add_argument("--status", help="default: what the gate's last ready record says")
     s.add_argument("--mention", action="append", default=[], help="<user id>:<Name>, e.g. the QA who reported it")
     s.add_argument("--out")
     s = sub.add_parser("mr"); s.add_argument("qa"); s.add_argument("--ticket"); s.add_argument("--out")
     s = sub.add_parser("links"); s.add_argument("qa"); s.add_argument("--set", action="append", default=[])
     s = sub.add_parser("publish"); s.add_argument("qa"); s.add_argument("--slug", required=True)
-    s.add_argument("--visibility", default="domain"); s.add_argument("--status", default="Ready for Test")
+    s.add_argument("--visibility", default="domain"); s.add_argument("--status", help="default: what the gate's last ready record says")
     s.add_argument("--report", choices=["auto", "yes", "no"], default="auto")
     s.add_argument("--attach", help="ticket ref: clips become attachments of the ticket, played inline in the comment or, with \"comment_clips\": \"link\" in config.json, linked to open in a new tab")
     s.add_argument("--mention", action="append", default=[], help="<user id>:<Name>")

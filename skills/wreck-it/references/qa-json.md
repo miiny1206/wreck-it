@@ -11,7 +11,7 @@
               "not_fixed": [{"item": "...", "ticket": "APP-170"}], "platform_note": "",
               "film_reason": "only when more than 3 cases are filmed: why a machine cannot check them",
               "level": "with levels: small|medium|large|reopen (the team's names)", "level_reason": "",
-              "checklist": {"keyboard": "pass: QA-02", "push": "n/a: no push on this screen"},
+              "checklist": {"keyboard": "pass: QA-02", "push": "n/a: no push on this screen", "real_device": "hand: HT-1 (a person still does it)"},
               "figma": "https://figma.com/...node-id=... or none: <why>",
               "design": {"file": "optional: ~/Downloads/shop.fig, for design_check.py", "node": "31:5448, when not the link's",
                          "skip": {"31:5473": "the phone's own dialog"},

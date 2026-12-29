@@ -796,6 +796,33 @@ class Report(Gate):
         self.assertEqual(r.returncode, 0, r.stderr)
         return open(r.stdout.strip()).read(), r.stderr
 
+    def test_comment_says_ready_only_after_the_ready_gate(self):
+        def verdict(*recs):
+            os.makedirs(self.env["WRECKIT_VERDICTS"], exist_ok=True)
+            sha = json.load(open(self.qa_path))["build"]["commit"]
+            recs = [{"qa": self.qa_path, **r} for r in recs]
+            json.dump({**recs[-1], "history": recs[:-1]}, open(os.path.join(self.env["WRECKIT_VERDICTS"], sha + ".json"), "w"))
+        draft, ready = "**Draft, not ready for test yet.**", "**Ready for Test.**"
+        self.assertIn(draft, self.comment()[0])
+        verdict({"stage": "ready", "verdict": "ISSUES"}, {"stage": "merge", "verdict": "PASS"})
+        self.assertIn(draft, self.comment()[0], "a merge PASS is not a ready PASS")
+        verdict({"stage": "ready", "verdict": "PASS", "qa": "/another/run/qa.json"})
+        self.assertIn(draft, self.comment()[0], "another run on the same commit")
+        verdict({"stage": "ready", "verdict": "ISSUES"}, {"stage": "ready", "verdict": "PASS"})
+        self.assertIn(ready, self.comment()[0])
+        self.assertIn("**Reopened.**", self.comment("--status", "Reopened")[0])
+
+    def test_local_build_is_named_and_mutation_said_once(self):
+        def f(q):
+            q["build"].update(channel="local", version="1.2.3", ref="")
+            q["build"].pop("qa_build", None)
+            q["proof"]["techniques"].append({"name": "mutation", "runs": 40, "result": "pass", "tickets": ["APP-1"]})
+        self.edit(f)
+        out = self.comment("--ticket", "APP-1")[0]
+        self.assertIn(f"1.2.3 (local commit {json.load(open(self.qa_path))['build']['commit'][:10]})", out)
+        self.assertEqual(out.count("mutation test"), 1, out)
+        self.assertIn("mutation test (37 of 40 mutants killed)", out)
+
     def test_comment_is_lean_and_per_ticket(self):
         self.edit(lambda q: q.update(report_url="https://r.example/x"))
         out, _ = self.comment("--ticket", "APP-1")
@@ -820,7 +847,7 @@ class Report(Gate):
                           {"risk": "big", "severity": "high", "what": "w", "mitigation": "m"}]
         self.edit(f)
         out, hints = self.comment("--ticket", "APP-1")
-        at = [out.index(x) for x in ("**Ready for Test.** An empty form works.", "_As a shopper", "| Form | The app closes | The form stays open |",
+        at = [out.index(x) for x in ("**Draft, not ready for test yet.** An empty form works.", "_As a shopper", "| Form | The app closes | The form stays open |",
                                      "| For QA |", "| Case |", "| big | High |", "| small | Low |", "**Cause:** json.loads got an empty string.",
                                      "[Merge request](https://g.example/1)", "**Proof:**")]
         self.assertEqual(at, sorted(at), "the order a reader asks in")
@@ -879,7 +906,7 @@ class Report(Gate):
         q["cases"][0]["ticket"] = "APP-1"
         json.dump(q, open(self.qa_path, "w"))
         out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
-        self.assertIn("**Ready for Test.** Empty input works again.", out)
+        self.assertIn("**Draft, not ready for test yet.** Empty input works again.", out)
         self.assertNotIn("Fixed: empty input", out)
         row = [l for l in out.splitlines() if l.startswith("| C1 |")]
         self.assertEqual(len(row), 1, "one row per case")
@@ -1156,6 +1183,12 @@ class TeamRules(Gate):
         self.requa(cases=self.cases(), tickets=[{**t[0], "checklist": {"keyboard": "pass: H1", "account": "n/a: none"}}],
                    qa__hand_tests=[{"id": "H1", "device": "iPhone 15", "steps": "s", "expected": "e", "why": "real phone"}])
         self.assertNotIn("checked by hand", self.record().stdout)
+        for answer, says in (("hand: H1", ""), ("hand: H9", "says hand but names no hand test"),
+                             ("n/a: not done yet, a person does it in H1", "says n/a, but a person still has to do it")):
+            self.requa(cases=self.cases(), tickets=[{**t[0], "checklist": {"keyboard": answer, "account": "n/a: none"}}],
+                       qa__hand_tests=[{"id": "H1", "device": "iPhone 15", "steps": "s", "expected": "e", "why": "real phone"}])
+            out = self.record().stdout
+            self.assertIn(says, out) if says else self.assertNotIn("checklist 'keyboard'", out)
 
     def test_large_needs_every_item(self):
         self.levels_cfg()
@@ -1605,6 +1638,15 @@ class ReportGrid(Gate):
         self.assertIn('| C1 | Open the cart | Pass | ▶ <a href="https://h.example/c1" target="_blank" rel="noopener">4 screenshots</a> |', out)
         self.assertIn('| Design | <a href="https://figma.com/n" target="_blank" rel="noopener">Figma</a> |', out)
         self.assertIn("Logo blurry (APP-9, was there before this change)", out)
+        # With a report page the N/A reasons stay there; what a person still has to do gets no tick.
+        q = json.load(open(self.qa_path))
+        q.update(report_url="https://r.example/x", qa={"setup": [], "hand_tests": [
+            {"id": "H1", "steps": "s", "expected": "e", "why": "real phone"}]})
+        q["tickets"][0]["checklist"]["keyboard"] = "pass: H1"
+        json.dump(q, open(self.qa_path, "w"))
+        r = subprocess.run([sys.executable, REPORT, "comment", self.qa_path], capture_output=True, text=True, env=self.env)
+        self.assertIn("| Check level | Medium. Keyboard: by hand (H1); 1 more does not apply, reasons in the report |",
+                      open(r.stdout.strip()).read())
         page = os.path.join(self.tmp, "r.html")
         r = subprocess.run([sys.executable, REPORT, "html", self.qa_path, "--out", page], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1678,8 +1720,8 @@ class Flow(Gate):
         self.assertIn("base fail, head pass", r.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "qa", "proof.log")))
         self.assertIn("quick=1", open(os.path.join(self.tmp, "qa", "proof-quick.log")).read())
-        self.assert_issue(self.add(), "`prove` has not run")
-        self.assertNotEqual(self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "v").returncode, 0)
+        self.assertEqual(self.add().returncode, 0, "shots may come before the full prove")
+        self.assert_issue(self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "v"), "proof.log missing")
 
     def test_the_label_comes_from_qa_json_and_a_wrong_one_is_refused(self):
         self.assertEqual(self.prove().returncode, 0)
@@ -1987,6 +2029,12 @@ class EnvCompare(unittest.TestCase):
         r = self.run_e("A=1\n# c\nexport B='x y'\n", 'B="x y"\nA=1  # note\n')
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertTrue(r.stdout.startswith("SAME (2 keys)"))
+
+    def test_an_empty_side_is_a_failed_pull_not_a_difference(self):
+        r = self.run_e("A=1\n", "Passphrase to unlock:\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing was compared", r.stderr)
+        self.assertNotIn("DIFFERENT", r.stdout)
 
     def test_flag_differs_and_value_is_not_printed(self):
         r = self.run_e("EXPO_PUBLIC_GA4=false\nTOKEN=secret-local\n", "EXPO_PUBLIC_GA4=true\nTOKEN=secret-ci\nNEW=1\n")

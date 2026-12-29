@@ -44,8 +44,12 @@ def load(src):
         r = subprocess.run(src[4:], shell=True, capture_output=True, text=True)
         if r.returncode:
             sys.exit(f"{src[4:]} exited {r.returncode}: {r.stderr.strip()[-500:]}")
-        return parse(r.stdout)
-    return parse(open(src).read())
+        out = parse(r.stdout)
+    else:
+        out = parse(open(src).read())
+    if not out:
+        sys.exit(f"{src}: no KEY=VALUE line, so nothing was compared (a locked vault or a pull that failed?)")
+    return out
 
 
 def h(v):
