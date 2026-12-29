@@ -11,11 +11,13 @@ services and third-party integrations.
 | Output | What it is | Made by |
 |---|---|---|
 | Proof | A repro test that fails on base and passes on the fix, plus the technique that fits the bug (model, property, fuzz, metamorphic, golden, contract) and mutation on the changed files | the writer writes it; a fresh verifier runs it with `verdict.py prove` |
-| Evidence | At most 10 cases per platform on the build QA installs. A screenshot grid (states x devices, one page) for most cases; a clip for a bug in an interaction, showing the app, the requests, the current step, counters and a result card | `grid.py`; `film.py` + `wire_log.py` (mitmproxy) |
+| Evidence | A few cases per ticket on a release build of the commit. A screenshot grid (before, after and design side by side, per state and device) for most cases; a clip for a bug in an interaction, showing the app, the requests, the current step, counters and a result card | `grid.py`; `film.py` + `wire_log.py` (mitmproxy) |
 | Handoff | Scope fixed / not fixed, build, platforms, side defects with tickets, questions with owners, setup, hand tests, dependencies | `qa.json`, checked by `verdict.py`, rendered by `report.py` |
 
-Small change: one ticket comment with the clips playing inline. Large change: a report page plus a short
-comment. `report.py mr` writes the merge request description for the reviewer from the same file: what changed
+The ticket comment starts with the user story and what the user saw before and sees now, then what QA does, the
+evidence and the risks. A larger change also gets a report page in tabs: the first one opens on the numbers (repro
+tests red then green, fuzz inputs, property runs, mutants killed), the others hold screens, tests by technique, risks,
+QA and changes. `report.py mr` writes the merge request description for the reviewer from the same file: what changed
 and why, how it was tested, risks with their evidence, the report and the rollout.
 
 v1 asked agents to fill long test tables and review each other. In practice the tables grew to hundreds
@@ -25,10 +27,10 @@ explain themselves, and turns every question QA used to ask into a check.
 
 ## Skills
 
-- **wreck-it**: the method (Step 0 oracle, Step 1 proof, Step 2 film, Step 3 handoff), the `qa.json`
+- **wreck-it**: the goal, how to decide, the order, the `qa.json`
   schema, batches and hunt mode (`references/hunt.md`) for whole apps and releases.
 - **verify-gate**: the fresh verifier's contract and `verdict.py` (`prove`, `status`, `record`, `check`,
-  `waive`). Hooks call `verdict.py check <sha> --for merge|resolve --ticket X`.
+  `waive`), `doctor.py` (can this setup run every case?) and `reflect.py` (what the gate refused, how many rounds). `guard.py` is a hook that stops a merge without a PASS.
 - **decision-log**: a reviewable trail for long or unattended runs.
 - **deslop**: removes AI code slop from a branch's diff before a commit or a handoff. Adapted from Cursor's
   `cursor-team-kit` (MIT).

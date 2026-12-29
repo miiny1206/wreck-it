@@ -1,6 +1,6 @@
 # Hunt mode: whole app, release or service
 
-Loaded only for a hunt (crash hunt, release sweep, "find bugs in X"), not for a ticket. A ticket uses the three outputs in SKILL.md. What a hunt finds still ends as cases in qa.json: each bug gets a repro test and a grid, or a clip when the bug is in an interaction.
+Loaded only for a hunt (crash hunt, release sweep, "find bugs in X"), not for a ticket. A ticket uses SKILL.md. What a hunt finds still ends as cases in qa.json: each bug gets a repro test and a grid, or a clip when the bug is in an interaction.
 
 ### The evidence rule: integration and mutation, every charter
 
@@ -42,7 +42,7 @@ turns it green hides both the flake and any real intermittent bug behind it.
 - Mobile TC rows run through a device tool (agent-device, Maestro or similar). Each row gets a grid, or a
   clip for an interaction, per platform at the SHA. The Repro row and the app smoke are also tests in the app's
   e2e suite (`mobile.md`), so Regression can rerun them. Web rows run in the browser with a
-  recording, or as Playwright tests when the project has a suite. A shell-script-only check is not
+  grid or clip, or as Playwright tests when the project has a suite. A shell-script-only check is not
   evidence: nothing can rerun it and nobody can watch it.
 
 ### Shared environments
@@ -67,7 +67,7 @@ where signals come from and how deep each step goes.
 | Model centre | what the diff touches and its consumers | every screen the customer passes, lifecycle, every integration, resources | endpoints, data, jobs, consumers (old app versions) |
 | Always run | charters from the diff + blast-radius regression | critical path, the platform's default set (step 4), security, network faults, soak + monkey, perf, motion, upgrade | contract, fault matrix, idempotency, authz, load |
 | Perf and motion | when a trigger fires (step 7) | always | load and latency |
-| Done means | gate (step 8) before commit or Ready for Test | release verdict | gate before deploy |
+| Done means | gate (step 8) before merge or Ready for Test | release verdict | gate before deploy |
 
 ### 1. Signals and research
 
@@ -347,7 +347,7 @@ New ideas:    <charters this session suggested>
 - **Random runs are reproducible or worthless.** Every generator, fuzzer and monkey run has a seed,
   recorded with any failure (monkey: `-s <seed> -p <pkg> --throttle 300 --pct-syskeys 0`). Don't
   trust an autonomous explorer's findings as they come: models invent bugs. A finding counts once
-  you reproduce it on video at the SHA.
+  you reproduce it at the SHA, with a grid or a clip.
 - **Every bug becomes a failing repro test** in the test project's `bugs/` folder, with a comment on
   what was found, on which build and device, and where the evidence is. It goes green when fixed
   and stays as the regression test.

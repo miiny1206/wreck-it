@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
 """Render what QA reads from qa.json: a report page (html-kit v2) and the ticket comment.
 
-  report.py html    <qa.json> [--out report.html]     the QA report; every case row links its grid and clips
+  report.py html    <qa.json> [--out report.html]     the report in tabs: the numbers that prove the work first, then
+                                                     screens (before, after, design), tests by technique, risks, QA
   report.py comment <qa.json> [--ticket APP-1] [--status "Ready for Test"] [--out comment.md]
+                                                     user story, before and after, what QA does, evidence, risks; it
+                                                     prints the sentences to rewrite before posting
   report.py mr      <qa.json> [--ticket APP-1] [--out mr.md]   the merge request description: what changed and why,
                                                      how it was tested, risks, report link and rollout
   report.py links   <qa.json> --set <CASE>-<platform>=<url> ...   store uploaded clip links in qa.json
   report.py publish <qa.json> --slug <prefix> [--visibility domain]
         uploads every grid page, clip and still, then the report, through $WRECKIT_PUBLISH (default ~/.config/wreck-it/publish.sh:
-        `publish.sh <file> <slug> <visibility>` prints the link), stores the links, writes comment.md
+        `publish.sh <file> <slug> <visibility>` prints the link), stores the links, writes comment.md (comment-<ticket>.md each when there are several)
 
 A clip cell shows its link once `links` has it, else the file name. "not filmed: <why>" is printed as
 "not filmed" with the reason in the row's note, so QA sees at a glance which
 platform has a video and why the other one does not.
 """
 import argparse
+import base64
 import hashlib
 import html
 import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 NOT_FILMED = re.compile(r"^not filmed\s*[:(—-]\s*(.*?)\)?$", re.I)
 E = html.escape
@@ -32,13 +38,6 @@ def before_src(qa, c):
     return qa.get("links", {}).get(f"{c['id']}-before") or c.get("before", "")
 
 
-def before_text(qa, c):
-    """The bug on base, shot while reproducing it: a link next to the after, never a case of its own."""
-    b = before_src(qa, c)
-    if not b:
-        return ""
-    return f" **Before the fix:** [{c['id']} on base]({b})" if b.startswith(("http", "/api/")) \
-        else f" **Before the fix:** {os.path.basename(b)} (not uploaded)"
 
 def ref_text(b):
     """build.ref for people: a string as it is, a per-platform object as "ios <id>, android <id>"."""
@@ -208,6 +207,29 @@ def counts(qa, cases):
     return filmed, passed
 
 
+def design_state(qa, ts):
+    """What design_check.py found: (rows of [ticket, screen, design, app, why], texts the same, texts compared). Every
+    difference is a row, whatever its reason; a kind of text with one reason (`match`) is one row."""
+    import design_check as D
+    rows, same, total = {}, 0, 0
+    for t in ts:
+        try:
+            rec = json.load(open(D.record_path(qa, t)))
+        except (OSError, ValueError):
+            continue
+        same += sum(s["same"] for s in rec["screens"] if s["shot"])
+        total += sum(s["texts"] for s in rec["screens"] if s["shot"])
+        for x in rec["differences"]:
+            why, kind = D.reason(t, x["text"])
+            r = rows.setdefault((t["id"], x["row"], kind or x["text"]), [t["id"], x["row"], x["text"], x["app"] or "Not on the screen", why or "No reason given", set()])
+            r[5].add(x["text"])
+        for s in rec["screens"]:
+            why = D.skipped(t).get(s["id"])
+            if not s["shot"]:
+                rows[(t["id"], s["id"])] = [t["id"], s["name"], "The whole screen" + (f", \"{s['first']}\"" if s["first"] else ""), "Not shot", why or "No reason given", set()]
+    return [r[:2] + [r[2] + (f" and {len(r[5]) - 1} more like it" if len(r[5]) > 1 else "")] + r[3:5] for r in rows.values()], same, total
+
+
 # ---------------------------------------------------------------- html
 def table(headers, rows):
     prim = ' listSlot="primary"'
@@ -217,174 +239,470 @@ def table(headers, rows):
     return f"<x-table><x-table-header-row>{h}</x-table-header-row><x-table-body>{body}</x-table-body></x-table>"
 
 
+def short_result(result):
+    """The verdict without its reason: "BLOCKED: no test order" is "Blocked"."""
+    r = re.split(r"[:(]", str(result or "No result"))[0].strip()
+    return r[:1].upper() + r[1:].lower()
+
+
+def result_reason(result):
+    r = str(result or "")
+    m = re.match(r"[^:(]*[:(]\s*(.*)$", r, re.S)
+    return (m.group(1)[:-1] if m and r.rstrip().endswith(")") and "(" in r[:m.start(1)] else m.group(1)).strip() if m else ""
+
+
 def chip(result):
     r = str(result).lower()
     tone = "success" if r == "pass" else "warning" if r.startswith("pass") else "danger"
-    return f'<x-chip tone="{tone}">{E(result)}</x-chip>'
+    why = result_reason(result)
+    return f'<x-chip tone="{tone}">{E(short_result(result))}</x-chip>' + (f'<br><x-text color="muted" size="sm">{E(why)}</x-text>' if why else "")
+
+
+# name in qa.json: (full name, what it does in one line, what one run is)
+TECHNIQUES = {
+    "example": ("Example-based test", "Fixed inputs with a known answer", "cases"),
+    "property": ("Property-based test", "Random inputs; one rule must hold for all of them", "random inputs"),
+    "fuzz": ("Fuzz test", "Broken and hostile inputs; nothing may crash or leak", "inputs"),
+    "model": ("Model-based test", "Random orders of actions, compared with a simple model of the feature", "action sequences"),
+    "simulation": ("Deterministic simulation", "The real code on a fake clock and network, a new timing per seed", "seeds"),
+    "metamorphic": ("Metamorphic test", "Change the input in a known way; the output must change with it", "input pairs"),
+    "golden": ("Golden master test", "Output compared with a recorded good copy", "outputs"),
+    "contract": ("Contract test", "Every answer the other system can give, played back to the app", "answers"),
+    "differential": ("Differential test", "Old and new code get the same input; the answers must match", "comparisons"),
+    "shadow": ("Shadow test", "The new code runs beside the old on real traffic, unseen by users", "requests"),
+    "chaos": ("Fault injection (chaos test)", "Network, disk or process fails on purpose", "faults"),
+    "authz": ("Access matrix test", "Every role asks for every route; the wrong role is refused", "requests"),
+    "load": ("Load test", "Many users at once, with a limit on time and errors", "requests"),
+    "mutation": ("Mutation test", "Small bugs are put in the code; a good test suite catches each one", "mutants"),
+}
+SEARCHING = ("property", "fuzz", "model", "simulation", "metamorphic", "differential")  # inputs nobody typed
+
+
+def tech(name):
+    n = str(name or "").strip().lower()
+    return TECHNIQUES.get(n) or TECHNIQUES.get(re.sub(r"[ -]?(based|test(ing)?s?)$", "", n)) or (str(name).capitalize() + " test", "", "runs")
+
+
+def num(v):
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def by_technique(qa, mine):
+    """{technique: {"runs": total, "tests": how many, "found": [...]}} in the order of the file."""
+    out = {}
+    for x in [x for x in (qa.get("proof") or {}).get("techniques") or [] if mine(x)]:
+        e = out.setdefault(str(x.get("name", "")).strip().lower(), {"runs": 0, "tests": 0, "found": []})
+        e["runs"] += num(x.get("runs")) or num(x.get("denied"))
+        e["tests"] += 1
+        e["found"] += [x["found"]] if x.get("found") else []
+    return out
+
+
+def mutants(qa):
+    mu = (qa.get("proof") or {}).get("mutation") or {}
+    total = num(mu.get("total") or mu.get("mutants"))
+    return (num(mu.get("killed")), total, mu) if total else (0, 0, mu)
+
+
+def repro_state(qa, mine):
+    """(shown red on base and green on the fix by `prove`, listed in qa.json)."""
+    reps = [r for r in (qa.get("proof") or {}).get("repro") or [] if mine(r)]
+    ran = proof_head(qa)[1]
+    return sum(1 for r in reps if ran.get(r.get("command")) == ("fail", "pass")), len(reps)
+
+
+def kpis(items):
+    """Tiles in rows of at most six and never a lonely one in the last row."""
+    rows = []
+    while items:
+        n = len(items) if len(items) <= 5 else 3 if len(items) in (6, 7) and len(items) - 3 >= 3 else 4 if len(items) % 5 == 1 else 5
+        rows.append(items[:n])
+        items = items[n:]
+    return "".join("<x-kpi-group>" + "".join(
+        f'<x-kpi heading="{E(h)}" value="{E(v)}">{E(foot)}</x-kpi>' for h, v, foot in r) + "</x-kpi-group>" for r in rows)
+
+
+def proof_numbers(qa, cases, mine):
+    """The figures that show the work, machine tests first. Nothing that did not run gets a tile."""
+    T = by_technique(qa, mine)
+    out = []
+    red, listed = repro_state(qa, mine)
+    if listed:
+        out.append(("Repro tests", f"{red}/{listed}" if red != listed else str(red), "red before the fix, green after"))
+    for n, e in T.items():
+        name, _, unit = tech(n)
+        tests = f"{e['tests']} test{'s' if e['tests'] != 1 else ''}"
+        if e["runs"] > 1:
+            out.append((name, f"{e['runs']:,}", f"{unit} in {tests}"))
+        else:
+            out.append((name, str(e["tests"]), tests))
+    killed, total, mu = mutants(qa)
+    if total:
+        out.append(("Mutants killed", f"{killed}/{total}", f"{100 * killed / total:.0f}% of the planted bugs caught"))
+    if (qa.get("proof") or {}).get("suites"):
+        m = re.search(r"\d[\d,.]*\s*/\s*\d[\d,.]*|\d[\d,.]*", str(qa["proof"]["suites"]))
+        out.append(("Test suite", m.group(0).replace(" ", "") if m else "ran", str(qa["proof"]["suites"])[:60]))
+    return out
+
+
+def device_numbers(qa, cases, ts=()):
+    filmed, passed = counts(qa, cases)
+    shots = sum(num(grid_record(qa, c).get("shots")) for c in cases)
+    _, same, total = design_state(qa, ts)
+    devs = {d for c in cases for d in grid_record(qa, c).get("devices") or []}
+    out = [("Cases passed", f"{passed}/{len(cases)}", "on a release build")] if cases else []
+    if shots:
+        out.append(("Screenshots", f"{shots:,}", f"{len(devs)} device{'s' if len(devs) != 1 else ''}"))
+    if total:
+        out.append(("Texts as in the design", f"{same}/{total}", "read off the screenshots"))
+    if filmed:
+        out.append(("Videos", str(filmed), " and ".join(PLAT.get(p, p) for p in plats(qa))))
+    bf = qa.get("bugs_found") or []
+    if bf:
+        fixed = sum(1 for x in bf if str(x.get("status", "")).lower().startswith("fixed"))
+        out.append(("Bugs found while testing", str(len(bf)), f"{fixed} fixed"))
+    return out
+
+
+def user_rows(t, qa):
+    """[(where, before, after)] a user sees. Without user_sees, what the changes say a user notices, no before."""
+    rows = [(str(r.get("where") or ""), str(r.get("before") or ""), str(r.get("after") or "")) for r in t.get("user_sees") or []]
+    if rows:
+        return rows
+    mine = for_ticket(t["id"])
+    return [(str(c.get("area") or ""), "", str(c["behavior_change"])) for c in qa.get("changes") or []
+            if mine(c) and c.get("behavior_change") and not str(c["behavior_change"]).lower().startswith("none")]
+
+
+def pictures(qa, c):
+    """What stands in the report for a case: before, after and design of the state that has most of them on one
+    device; without any of those, the last screen (where the steps end) of up to three devices. A grid made by an older grid.py is
+    read from its shots file."""
+    g = grid_record(qa, c)
+    if not g:
+        return []
+    d = os.path.dirname(g["_page"])
+    pics = g.get("pictures")
+    if pics is None:
+        try:
+            pics = [json.loads(l) for l in open(os.path.join(d, c["id"] + ".shots.jsonl")) if l.strip()]
+        except (OSError, ValueError):
+            return []
+    pics = [{**x, "side": x.get("side") or ("design" if x.get("platform") == "design" else "after"),
+             "path": os.path.join(d, x.get("file", ""))} for x in pics]
+    pics = [x for x in pics if os.path.isfile(x["path"])]
+    best = []
+    for r in dict.fromkeys(x["row"] for x in pics):
+        for dev in dict.fromkeys(x["device"] for x in pics if x["row"] == r and x["side"] == "after"):
+            here = [next((x for x in pics if x["row"] == r and x["side"] == k and (k == "design" or x["device"] == dev)), None)
+                    for k in ("before", "after", "design")]
+            here = [x for x in here if x]
+            if len(here) > len(best):
+                best = here
+    if len(best) > 1:
+        return best
+    after = [x for x in pics if x["side"] == "after"]
+    return [next(x for x in reversed(after) if x["device"] == dev) for dev in dict.fromkeys(x["device"] for x in after)][:3]
+
+
+def link_or_name(v, text):
+    return f'<x-link href="{E(v)}">{E(text)}</x-link>' if str(v).startswith(("http", "/api/")) else f"{E(text)} ({E(os.path.basename(str(v)))})"
+
+
+def case_links(qa, c):
+    """Every piece of evidence of a case, as links once it is uploaded."""
+    out = []
+    g = grid_record(qa, c)
+    if g:
+        out.append(link_or_name(qa.get("links", {}).get(f"{c['id']}-grid") or g.get("_page", ""), grid_label(g)))
+    for p in plats(qa):
+        v, why = cell(qa, c, p)
+        if v:
+            out.append(link_or_name(v, f"{PLAT.get(p, p)} video"))
+        elif why and p not in (g.get("platforms") or []):
+            out.append(E(f"{PLAT.get(p, p)} not filmed: {why}"))
+    if before_src(qa, c):
+        out.append(link_or_name(before_src(qa, c), "before the fix"))
+    out += [link_or_name(still_src(qa, c, i, st), "close-up: " + st.get("caption", "")) for i, st in enumerate(c.get("stills", []))]
+    if c.get("covered_by"):
+        out.append(E(f"checked by {c['covered_by']}"))
+    return out
+
+
+CSS = """
+.sides{display:grid;gap:var(--space-sm);align-items:start}
+.shot{display:flex;flex-direction:column;gap:var(--space-xs)}
+"""
+
+
+def short_device(x):
+    """A device label that fits over a small picture: its first two words, without a serial number."""
+    words = [w for w in re.split(r"[\s,]+", re.sub(r"\(.*?\)", "", x["device"])) if len(w) > 1 and not re.fullmatch(r"(?=.*\d)[A-Z0-9]{8,}|\S*-\S*-\S*", w)]
+    return " ".join(words[:2])[:18] or PLAT.get(x.get("platform"), "Screen")
+
+
+def case_card(qa, c, tmp):
+    import grid as G
+    pics = pictures(qa, c)
+    names = {"before": ("Before", "warning"), "after": ("After", "success"), "design": ("Design", "accent")}
+    compares = len({x["side"] for x in pics}) > 1
+    figs = []
+    for x in pics:
+        f, mime = G.shrink(x["path"], tmp, x.get("mark") or "", 760)
+        label, tone_ = names[x["side"]] if compares else (short_device(x), "default")
+        data = base64.b64encode(open(f, "rb").read()).decode()
+        figs.append(f'<div class="shot"><div><x-chip size="sm" tone="{tone_}">{E(label)}</x-chip></div>'
+                    f'<x-image frame loading="lazy" alt="{E(c["id"])}, {E(label)}" src="data:{mime};base64,{data}"></x-image></div>')
+    notes = "".join(f'<x-text color="muted" size="sm">{E(n)}</x-text>' for n in [c.get("watch_note")] if n)
+    pic = f'<div class="sides" style="grid-template-columns:repeat(3,minmax(0,1fr))">{"".join(figs)}</div>'
+    links = " · ".join(case_links(qa, c))
+    return (f'<x-card heading="{E(c["id"])}: {E(qa_text(c))}" description="Expected: {E(c.get("expected", ""))}">'
+            f'<x-chip slot="title-end" size="sm" tone="{chip_tone(c.get("result"))}">{E(short_result(c.get("result")))}</x-chip>'
+            f'<x-stack gap="sm">{pic}{notes}<x-text size="sm">{links}</x-text></x-stack></x-card>')
+
+
+def screens_tab(qa, cases, ts):
+    import shutil
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="report-")
+
+    def group(cs):
+        shown = [c for c in cs if pictures(qa, c)]
+        rest = [c for c in cs if c not in shown]
+        h = f'<x-grid columns="2" min="lg">{"".join(case_card(qa, c, tmp) for c in shown)}</x-grid>' if shown else ""
+        if rest:
+            h += table(["Case", "What it shows", "Result", "Evidence"],
+                       [[E(c["id"]), f'{E(qa_text(c))}<br><x-text color="muted">Expected: {E(c.get("expected", ""))}</x-text>',
+                         chip(c.get("result", "")), "<br>".join(case_links(qa, c)) or "In the machine tests"] for c in rest])
+        return f'<x-stack gap="md">{h}</x-stack>'
+    try:
+        parts = [(t["id"], [c for c in cases if c.get("ticket") == t["id"]]) for t in ts] if len(ts) > 1 else []
+        loose = [c for c in cases if c.get("ticket") not in {t["id"] for t in ts}] if parts else []
+        parts = [x for x in parts + [("All tickets", loose)] if x[1]]
+        if len(ts) < 2:  # one ticket: a tab per kind of case, so a tab holds a line or two of cards
+            names = {"Repro": "Reported steps", "QA": "QA's cases", "Edge": "Risky cases", "Regression": "Other places", "Smoke": "Main journey",
+                     "Machine": "Automated"}
+            kinds = list(dict.fromkeys(str(c.get("kind") or "Other") for c in cases))
+            parts = [(names.get(k, k), [c for c in cases if str(c.get("kind") or "Other") == k]) for k in kinds]
+        if len(cases) <= 4 or len(parts) < 2:
+            return group(cases)
+        return '<x-tabs variant="secondary" accessibilityLabel="Cases">' + "".join(
+            f'<x-tab heading="{E(n)}">{group(cs)}</x-tab>' for n, cs in parts) + "</x-tabs>"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def not_checked(qa, mine):
+    """[(what, who, why)]: gaps by name. `not_checked`, plus platforms a case says it was not filmed on."""
+    return [(str(n.get("what") or ""), str(n.get("who") or ""), str(n.get("why") or "")) for n in qa.get("not_checked") or [] if mine(n)]
+
+
+def tests_tab(qa, mine):
+    pr = qa.get("proof") or {}
+    head, ran = proof_head(qa)
+    T = by_technique(qa, mine)
+    s = []
+    rows = []
+    for x in [x for x in pr.get("techniques") or [] if mine(x)]:
+        name, does, unit = tech(x.get("name"))
+        what = E(str(x.get("target") or ""))
+        if x.get("against"):
+            what += f"<br>{E('Compared with ' + str(x['against']))}"
+        if x.get("roles"):
+            what += f"<br>{E(str(len(x['roles'])) + ' roles, ' + str(x.get('routes', '?')) + ' routes, ' + str(x.get('denied', '?')) + ' refused')}"
+        seed = f"<br><x-text color=\"muted\" size=\"sm\">Seed: {E(str(x['seed']))}</x-text>" if x.get("seed") not in (None, "") else ""
+        rows.append([f'<x-text type="strong">{E(name)}</x-text><br><x-text color="muted" size="sm">{E(does)}</x-text>', what,
+                     (f"{num(x['runs']):,} {E(unit)}" if num(x.get("runs")) else "1 run") + seed,
+                     E(str(x["found"])) if x.get("found") else "Nothing found", chip(str(x.get("result", "")).capitalize())])
+    killed, total, mu = mutants(qa)
+    if total:
+        name, does, unit = tech("mutation")
+        files = ", ".join(str(f) for f in mu.get("files") or [])
+        rows.append([f'<x-text type="strong">{name}</x-text><br><x-text color="muted" size="sm">{does}</x-text>',
+                     E((str(mu.get("tool") or "") + ": " + files)[:220].strip(": ")), f"{total:,} {unit}",
+                     E(f"{killed} killed, {total - killed} left" + (f": {mu['survivors_note']}" if mu.get("survivors_note") else "")),
+                     chip("Pass" if not num(mu.get("survivors_unexplained")) else "Fail")])
+    if rows:
+        s.append('<x-section heading="Techniques">' + table(["Technique", "What it checked", "How much", "What it found", "Result"], rows))
+        unused = [TECHNIQUES[k][0].lower() for k in ("property", "fuzz", "model", "simulation", "metamorphic", "contract",
+                                                    "differential", "mutation") if k not in T and not (k == "mutation" and total)]
+        why = pr.get("not_used") or {}
+        if unused:
+            s.append(f'<p><x-text color="muted">Not used in this run: {E(", ".join(unused))}.'
+                     + "".join(f" {E(tech(k)[0])}: {E(str(v))}." for k, v in why.items()) + "</x-text></p>")
+        s.append("</x-section>")
+    elif pr.get("techniques_none"):
+        s.append(f'<x-section heading="Techniques"><p>Repro and example tests only: {E(str(pr["techniques_none"]))}</p></x-section>')
+    reps = [r for r in pr.get("repro") or [] if mine(r)]
+    if reps:
+        word = {"fail": chip_("Red", "danger"), "pass": chip_("Green", "success")}
+        s.append('<x-section heading="Repro tests" description="The same test on the code before the fix and after it.">'
+                 + table(["Ticket", "Test", "Before the fix", "After the fix"],
+                         [[E(str(r.get("ticket") or "")), E(str(r.get("test") or r.get("command") or "")),
+                           word.get((ran.get(r.get("command")) or ("", ""))[0], "Not run"),
+                           word.get((ran.get(r.get("command")) or ("", ""))[1], "Not run")] for r in reps]) + "</x-section>")
+    facts = [("Commit", str((qa.get("build") or {}).get("commit", ""))[:10]), ("Result", f"exit {head['exit']}" if head.get("exit") else "No recorded run"),
+             ("Took", f"{num(head['seconds']) // 60} min {num(head['seconds']) % 60} s" if head.get("seconds") else ""),
+             ("Suite", str(pr.get("suites") or "")), ("Tools", head.get("toolchain", ""))]
+    cmd = f'<x-code-block language="sh">{E(str(pr["command"]))}</x-code-block>' if pr.get("command") else ""
+    s.append('<x-section heading="How to run it again" description="Run by the verifier in a clean copy of the commit.">'
+             + table(["What", "Value"], [[E(k), E(v)] for k, v in facts if v]) + cmd + "</x-section>")
+    return "".join(s)
+
+
+def chip_(text, tone_):
+    return f'<x-chip tone="{tone_}" size="sm">{E(text)}</x-chip>'
+
+
+def chip_tone(result):
+    r = str(result or "").lower()
+    return "success" if r == "pass" else "warning" if r.startswith("pass") else "danger"
+
+
+SEV = {"high": "danger", "medium": "warning", "low": "default"}
+
+
+def by_severity(risks):
+    return sorted(risks, key=lambda r: ("high", "medium", "low").index(str(r.get("severity", "")).lower())
+                  if str(r.get("severity", "")).lower() in SEV else 3)
+
 
 
 def page(qa, ticket=None):
-    ts = tickets_of(qa, ticket)
-    cases = cases_of(qa, ticket)
-    b = qa.get("build", {})
-    pr = qa.get("proof", {})
-    mine = for_ticket(ticket)
-    title = " + ".join(t["id"] for t in ts) + ": " + (ts[0].get("title", "") if len(ts) == 1 else "QA report")
-    filmed, passed = counts(qa, cases)
-    s = [f'<x-section heading="Summary"><p>{E(qa.get("headline", ""))}</p>',
-         '<x-kpi-group>',
-         f'<x-kpi heading="Cases passing" value="{passed}/{len(cases)}"></x-kpi>',
-         f'<x-kpi heading="Videos ({" + ".join(PLAT.get(p, p) for p in plats(qa))})" value="{filmed}"></x-kpi>']
-    ngrid = sum(1 for c in cases if c.get("grid"))
-    if ngrid:
-        s.append(f'<x-kpi heading="Screenshot grids" value="{ngrid}"></x-kpi>')
-    if pr.get("suites"):
-        s.append(f'<x-kpi heading="Unit tests" value="{E(str(pr["suites"]))}"></x-kpi>')
-    mu = pr.get("mutation")
-    if mu and mu.get("score") is not None:
-        s.append(f'<x-kpi heading="Mutation score ({E(str(mu.get("total", "?")))} mutants)" value="{mu["score"]}%"></x-kpi>')
-    bf = qa.get("bugs_found", [])
-    if bf:
-        fixed = sum(1 for x in bf if str(x.get("status", "")).lower().startswith("fixed"))
-        s.append(f'<x-kpi heading="Bugs found ({fixed} fixed)" value="{len(bf)}"></x-kpi>')
-    s.append("</x-kpi-group>")
-    if qa.get("video_note"):
-        s.append(f"<p>{E(qa['video_note'])}</p>")
-    s.append("</x-section>")
+    """The report in tabs. A reader who opens only the first one sees the result, the figures behind it, what
+    changed for the user and the worst risk; each other tab answers one question."""
+    ts, cases, mine = tickets_of(qa, ticket), cases_of(qa, ticket), for_ticket(ticket)
+    b, q = qa.get("build", {}), qa.get("qa", {})
+    pr = qa.get("proof") or {}
+    title = ts[0].get("title") and f"{ts[0]['id']}: {ts[0]['title']}" if len(ts) == 1 else f"QA report, {len(ts)} tickets"
+    title = title or f"{ts[0]['id']}: QA report" if ts else "QA report"
+    risks = by_severity([r for r in qa.get("risks") or [] if mine(r)])
+    gaps = not_checked(qa, mine)
+    _, passed = counts(qa, cases)
+    good = passed == len(cases)
+    T = by_technique(qa, mine)
+    searched = sum(T[k]["runs"] for k in T if k in SEARCHING)
+    lead = qa.get("headline", "") if not ticket or len(qa.get("tickets", [])) == 1 else (ts[0].get("summary") or qa.get("headline", ""))
 
-    # scope
+    def long(head, heads, rows):
+        """A table of a few rows stands open; a long one is folded, so the tab stays short."""
+        if not rows:
+            return ""
+        if len(rows) <= 8:
+            return part(head, table(heads, rows))
+        return f'<x-accordion><x-accordion-item heading="{E(head)}: {len(rows)}">{table(heads, rows)}</x-accordion-item></x-accordion>'
+
+    def part(head, body, desc="", count=""):
+        return (f'<x-section heading="{E(head)}"' + (f' description="{E(desc)}"' if desc else "")
+                + (f' count="{count}"' if count else "") + f">{body}</x-section>") if body else ""
+
+    # ---- overview
+    o = [kpis(proof_numbers(qa, cases, mine)), kpis(device_numbers(qa, cases, ts))]
+    if searched:
+        found = sum(len(T[k]["found"]) for k in T)
+        o.append(f'<p>{searched:,} of these runs used inputs or timings the machine made up, not ones a person typed.'
+                 + (f" They found {found} bug{'s' if found != 1 else ''}; the Tests tab names {'them' if found != 1 else 'it'}." if found else "") + "</p>")
     rows = []
     for t in ts:
-        for f in t.get("fixed", []):
-            rows.append([E(t["id"]), "Fixed", E(f)])
-        for n in t.get("not_fixed", []):
-            rows.append([E(t["id"]), "Not in this change", E(n.get("item", "")) + (f" → {E(n['ticket'])}" if n.get("ticket") else f" ({E(n.get('why', ''))})")])
-    s.append(f'<x-section heading="Scope">{table(["Ticket", "Status", "Item"], rows)}</x-section>')
-    crow = [[E(t["id"]), E(level_label(t["level"])) if t.get("level") else "—",
-             "<br>".join(E(x) for x in checklist_lines(t)) or "—"] for t in ts if t.get("level") or t.get("checklist")]
-    if crow:
-        s.append(f'<x-section heading="Check level and checklist">{table(["Ticket", "Level", "Checklist"], crow)}</x-section>')
-
-    if qa.get("changes"):
-        s.append('<x-section heading="What changed and why">'
-                 + table(["Area", "Root cause", "Fix", "What a user notices"],
-                         [[E(str(x.get(k) or "—")) for k in ("area", "root_cause", "fix", "behavior_change")]
-                          for x in qa["changes"] if mine(x)]) + "</x-section>")
-
-    # cases
-    rows = []
-    for c in cases:
-        cells = []
-        notes = [c.get("note", "")] if c.get("note") else []
-        g = grid_record(qa, c)
-        gurl = qa.get("links", {}).get(f"{c['id']}-grid")
-        for p in plats(qa):
-            v, why = cell(qa, c, p)
-            if v:
-                cells.append(f'<x-link href="{E(v)}">{PLAT.get(p, p)}</x-link>' if v.startswith(("http", "/api/")) else E(os.path.basename(v)))
-            elif g and p in (g.get("platforms") or []):
-                cells.append("in the screenshots")
-            else:
-                cells.append("not filmed")
-                if why:
-                    notes.append(f"{PLAT.get(p, p)} not filmed: {why}")
-        shows = f"{E(c.get('shows', ''))}<br><x-text color=\"muted\">Expected: {E(c.get('expected', ''))}</x-text>"
-        if g:
-            shows += (f'<br><x-link href="{E(gurl)}">{E(grid_label(g))}</x-link>' if gurl
-                      else f"<br>{E(grid_label(g))} ({E(os.path.basename(g.get('_page', '')))})")
-        bf = before_src(qa, c)
-        if bf:
-            shows += (f'<br><x-link href="{E(bf)}">Before the fix (base)</x-link>' if bf.startswith(("http", "/api/"))
-                      else f"<br>Before the fix (base): {E(os.path.basename(bf))}")
-        for i, st in enumerate(c.get("stills", [])):
-            src = still_src(qa, c, i, st)
-            cap = E(st.get("caption", "close-up"))
-            notes_html = f'<x-link href="{E(src)}">Close-up: {cap}</x-link>' if src.startswith(("http", "/api/")) else f"Close-up: {cap} ({E(os.path.basename(src))})"
-            shows += f"<br>{notes_html}"
-        if notes:
-            shows += "".join(f'<br><x-text color="muted">{E(n)}</x-text>' for n in notes)
-        rows.append([E(c["id"]), shows, chip(c.get("result", ""))] + cells)
-    s.append(f'<x-section heading="Cases" description="Each video: the app on the left, requests on the right, '
-             f'the step and counters at the bottom, a result card at the end.">'
-             f'{table(["Case", "What it shows", "Result"] + [PLAT.get(p, p) for p in plats(qa)], rows)}'
-             f'<p>Build: {E(b.get("version", ""))}, {E(b.get("channel", ""))} {E(ref_text(b))}, '
-             f'{E(b.get("bundle", ""))}, commit <code>{E(b.get("commit", "")[:10])}</code>.</p>')
-    for n in b.get("notes", []):
-        s.append(f"<p>{E(n)}</p>")
-    if b.get("contains") or b.get("missing"):
-        s.append(f"<p>In this build: {E(', '.join(b.get('contains', [])) or '—')}. Not in it: {E(', '.join(b.get('missing', [])) or '—')}.</p>")
-    s.append("</x-section>")
-
-    # QA
-    q = qa.get("qa", {})
-    hts = q.get("hand_tests", [])
-    body = []
-    if q.get("setup"):
-        body.append("<p>Setup:</p><ul>" + "".join(f"<li>{E(x)}</li>" for x in setup_of(q, mine)) + "</ul>")
-    if hts:
-        for h in hts:
-            body.append(f'<x-card heading="{E(h["id"])}: {E(h.get("device", ""))}"><p>{E(h["steps"])}</p>'
-                        f'<p><strong>Expected:</strong> {E(h["expected"])}</p>'
-                        f'<x-text color="muted">Why by hand: {E(h.get("why", ""))}</x-text></x-card>')
-        head = f"QA watches the videos and tests {len(hts)} case{'s' if len(hts) > 1 else ''} by hand"
+        for where, before, after in user_rows(t, qa):
+            rows.append(([E(t["id"])] if len(ts) > 1 else []) + [E(where), E(before) or "Not described", E(after)])
+    if rows and all(r[-2] == "Not described" for r in rows):
+        rows, heads = [r[:-2] + r[-1:] for r in rows], ["Where", "What a user sees now"]
     else:
-        head = "QA only watches the videos"
-    if q.get("build_note"):
-        body.append(f'<x-alert tone="warning" heading="Build for the hand tests">{E(q["build_note"])}</x-alert>')
-    s.append(f'<x-section heading="{E(head)}">{"".join(body) or "<p>No hand test needed.</p>"}</x-section>')
+        heads = ["Where", "Before", "After"]
+    left = [c for c in cases if not str(c.get("result", "")).lower().startswith("pass")]
+    opened = bool(risks or gaps or left)
+    if opened:
+        o.append(part("Still open", table(["Kind", "What", "Limited by, or who does it"],
+                 [[chip_(short_result(c.get("result")), "danger"),
+                   E(f"{c['id']}: {qa_text(c)}"), E(result_reason(c.get("result")) or "See Screens")]
+                  for c in left]
+                 + [[chip_(str(r.get("severity") or "not rated").capitalize() + " risk", SEV.get(str(r.get("severity", "")).lower(), "default")),
+                   E(str(r.get("risk") or "")), E(str(r.get("mitigation") or "Nothing yet"))] for r in risks[:3]]
+                 + [[chip_("Not checked", "warning"), E(w), E(f"{who}" + (f": {why}" if why else ""))] for w, who, why in gaps[:4]]),
+                 desc=(f"The {min(3, len(risks))} highest of {len(risks)} risks; the rest are under Risks." if len(risks) > 3 else "")))
 
-    def sect(key, head, cols, f, intro=""):
-        items = qa.get(key, [])
-        if items or intro:
-            s.append(f'<x-section heading="{head}">' + (f"<p>{E(intro)}</p>" if intro else "")
-                     + (table(cols, [f(x) for x in items]) if items else "") + "</x-section>")
+    story = "".join(f"<p>{E(t['story'])}</p>" for t in ts if t.get("story")) if len(ts) == 1 else ""
+    heads = (["Ticket"] if len(ts) > 1 else []) + heads
+    seen = part("What a user sees", story + (table(heads, rows) if rows else "")) if len(rows) <= 8 else long("What a user sees", heads, rows)
+    o.insert(len(o) - 1 if opened and len(ts) == 1 else len(o), seen)  # one ticket: the change first; a batch: what is open first
 
-    sect("regression", "Regression", ["Shared code changed", "Effect elsewhere"],
-         lambda x: [E(x.get("code", "")), E(x.get("effect", ""))], qa.get("regression_summary", ""))
-    sect("release_blockers", "Before release (not QA items)", ["Item", "Why"],
-         lambda x: [E(x.get("item", "")), E(x.get("why", ""))])
-    sect("risks", "Risks", ["Risk", "Severity", "What happens", "Mitigation", "Evidence"],
-         lambda x: [E(str(x.get(k) or "—")) for k in ("risk", "severity", "what", "mitigation", "evidence")])
+    # ---- risks
+    r_ = [part("Risks", table(["Risk", "Level", "What happens", "What limits it", "Shown by"],
+                              [[E(str(x.get("risk") or "")), chip_(str(x.get("severity") or "not rated").capitalize(), SEV.get(str(x.get("severity", "")).lower(), "default")),
+                                E(str(x.get("what") or "Not described")), E(str(x.get("mitigation") or "Nothing yet")), E(str(x.get("evidence") or "No evidence"))] for x in risks])
+               if risks else "<p>No open risk found.</p>")]
+    reg = [x for x in qa.get("regression") or [] if mine(x)]
+    r_.append(part("Other places this code is used", (f"<p>{E(qa['regression_summary'])}</p>" if qa.get("regression_summary") else "")
+                   + (table(["Shared code", "Effect"], [[E(x.get("code", "")), E(x.get("effect", ""))] for x in reg]) if reg else "")))
+    blockers = [x for x in qa.get("release_blockers") or [] if mine(x)]
+    r_.append(part("Before release", table(["To do", "Why"], [[E(x.get("item", "")), E(x.get("why", ""))] for x in blockers]) if blockers else ""))
     ro = rollout_lines(qa)
-    if ro:
-        s.append('<x-section heading="Rollout"><ul>' + "".join(f"<li>{E(x)}</li>" for x in ro) + "</ul></x-section>")
+    r_.append(part("Rollout", "<ul>" + "".join(f"<li>{E(x)}</li>" for x in ro) + "</ul>" if ro else ""))
+    side = [x for x in qa.get("side_defects") or [] if not ticket or x.get("for", ticket) == ticket]
+    r_.append(long("Other defects seen", ["Defect", "Where it goes"],
+              [[E(x.get("what", "")) + (" (was there before)" if x.get("pre_existing") else ""),
+                E(x.get("ticket") or (f"fixed in {x['fixed_in']}" if x.get("fixed_in") else "No ticket yet"))] for x in side]))
+    bf = [x for x in qa.get("bugs_found") or [] if mine(x)]
+    r_.append(part("Bugs found while testing", table(["Bug", "Severity", "Status"],
+              [[E(x.get("bug", "")), E(x.get("severity", "")), E(x.get("status", ""))] for x in bf]) if bf else ""))
+    rv = qa.get("reviews") or []
+    r_.append(part("Reviews", table(["Reviewer", "Verdict", "Main points now"],
+              [[E(x.get("reviewer", "")), E(x.get("verdict", "")), E(x.get("points", ""))] for x in rv]) if rv else ""))
 
-    # machine proof + bugs found
+    # ---- QA
+    hts = [h for h in q.get("hand_tests", []) if mine(h)]
+    a_ = []
+    facts = [("Build", b.get("qa_build") or f"{b.get('version', '')} ({b.get('channel', '')} {ref_text(b)})"),
+             ("App", b.get("bundle", "")), ("Commit", str(b.get("commit", ""))[:10]),
+             ("In this build", ", ".join(b.get("contains") or [])), ("Not in it", ", ".join(b.get("missing") or []))]
+    a_.append(part("The build", table(["What", "Value"], [[E(k), E(v)] for k, v in facts if v])
+                   + "".join(f"<p>{E(n)}</p>" for n in (b.get("notes") or []) + [x for x in (qa.get("video_note"), q.get("build_note")) if x])))
+    st = setup_of(q, mine)
+    a_.append(part("Before you start", "<ul>" + "".join(f"<li>{E(x)}</li>" for x in st) + "</ul>" if st else ""))
+    a_.append(part("Test by hand", table(["Test", "Steps", "Expected", "Why by hand"],
+              [[E(h["id"]) + (f"<br>{E(h['device'])}" if h.get("device") else ""), E(h.get("steps", "")), E(h.get("expected", "")), E(h.get("why", ""))]
+               for h in hts]) if hts else "<p>Nothing to test by hand: look at the screens and videos.</p>"))
+    a_.append(part("Not checked", table(["What", "Who does it", "Why"], [[E(w), E(who), E(why) or "Not said"] for w, who, why in gaps]) if gaps else ""))
+    qs = [x for x in qa.get("questions") or [] if mine(x)]
+    a_.append(part("Open questions", table(["Question", "For", "Answer"],
+              [[E(x.get("q", "")), E(f"{x.get('owner', '')} ({audience(x) or '?'})"), E(x.get("answer") or "Open")] for x in qs]) if qs else ""))
+    dep = [d for d in qa.get("dependencies") or [] if not ticket or d.get("for", ticket) == ticket]
+    a_.append(part("Depends on", table(["Ticket", "Status", "Note"], [[E(d.get("ticket", "")), E(d.get("status", "")), E(d.get("note", ""))] for d in dep]) if dep else ""))
+
+    # ---- changes
+    ch = [c for c in qa.get("changes") or [] if mine(c)]
+    c_ = [part("Cause and fix", table(["Where", "Why it happened", "What the code does now"],
+          [[E(x.get("area", "")) + (f"<br>{E(x.get('ticket') or ', '.join(x.get('tickets') or []))}" if len(ts) > 1 else ""),
+            E(str(x.get("root_cause") or "Not stated")), E(str(x.get("fix") or "Not stated"))] for x in ch]) if ch else "")]
     rows = []
-    for r in pr.get("repro", []):
-        rows.append(["Repro", E(r.get("test", "")), "fails on base, passes on head"])
-    for x in [x for x in pr.get("techniques", []) if mine(x)]:
-        rows.append([E(x.get("name", "")), E(x.get("target", "")),
-                     E(f"{x.get('runs', '')} runs, {x.get('result', '')}".strip(", ")) + (f": {E(x['found'])}" if x.get("found") else "")])
-    if mu:
-        rows.append(["mutation", E(", ".join(mu.get("files", []))[:200]),
-                     E(f"{mu.get('killed', '?')}/{mu.get('total', '?')} killed ({mu.get('score', '?')}%), survivors: {mu.get('survivors_note', 'none')}")])
-    intro = pr.get("summary") or ""
-    s.append(f'<x-section heading="Machine tests" description="Run by the verifier at the build commit: {E(pr.get("command", ""))}">'
-             + (f"<p>{E(intro)}</p>" if intro else "") + table(["Technique", "On", "Result"], rows))
-    if qa.get("bugs_found"):
-        s.append('<x-section heading="Bugs found on the way">' + table(["ID", "Bug", "Severity", "Status"],
-                 [[E(x.get("id", "")), E(x.get("bug", "")), E(x.get("severity", "")), E(x.get("status", ""))] for x in qa["bugs_found"]]) + "</x-section>")
-    s.append("</x-section>")
+    for t in ts:
+        fixed = t.get("fixed") or []
+        rows += [[E(t["id"]), chip_("Done", "success"), E(f)] for f in ([fixed] if isinstance(fixed, str) else fixed)]
+        rows += [[E(t["id"]), chip_("Not in this change", "warning"), E(n.get("item", "") + (f", in {n['ticket']}" if n.get("ticket") else f": {n.get('why', '')}"))]
+                 for n in t.get("not_fixed") or []]
+    c_.append(part("Scope", table(["Ticket", "Status", "Item"], rows) if rows else ""))
+    crow = [[E(t["id"]), E(level_label(t["level"])) if t.get("level") else "Not set", "<br>".join(E(x) for x in checklist_lines(t)) or "None"]
+            for t in ts if t.get("level") or t.get("checklist")]
+    c_.append(part("Check level and checklist", table(["Ticket", "Level", "Checklist"], crow) if crow else ""))
 
-    sect("reviews", "Reviews", ["Reviewer", "Verdict", "Main points now"],
-         lambda x: [E(x.get("reviewer", "")), E(x.get("verdict", "")), E(x.get("points", ""))],
-         "Each reviewer read the ticket and the code from one point of view, without the author's summary."
-         if qa.get("reviews") else "")
-    sect("side_defects", "Side defects", ["What", "Ticket"], lambda x: [E(x.get("what", "")) + (" (pre-existing)" if x.get("pre_existing") else ""), E(x.get("ticket") or (f"fixed in {x['fixed_in']}" if x.get("fixed_in") else ""))])
-    sect("dependencies", "Depends on", ["Ticket", "Status", "Note"],
-         lambda x: [E(x.get("ticket", "")), E(x.get("status", "")), E(x.get("note", ""))])
-    sect("questions", "Open questions", ["Question", "For", "Owner", "Answer"],
-         lambda x: [E(x.get("q", "")), E(audience(x) or "?"), E(x.get("owner", "")), E(x.get("answer") or "open")])
-
+    differ = [[E(x) for x in (r if len(ts) > 1 else r[1:])] for r in design_state(qa, ts)[0]]
+    heads = (["Ticket"] if len(ts) > 1 else []) + ["Screen", "Design", "App", "Why"]
+    tabs = [("Overview", "".join(o)), ("Screens", (screens_tab(qa, cases, ts) if cases else "") + long("Different from the design", heads, differ)), ("Tests", tests_tab(qa, mine)),
+            ("Risks", "".join(r_)), ("For QA", "".join(a_)), ("Changes", "".join(c_))]
     KIT = _kit_url()
+    state = f"{passed} of {len(cases)} cases pass" if cases else "Machine proof only"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{E(title)}</title>
 <link rel="stylesheet" href="{KIT}/kit.css"><script src="{KIT}/kit.js" defer></script>
-</head><body><x-page width="wide" heading="{E(title)}" description="QA report, build {E(b.get('version', ''))}, commit {E(b.get('commit', '')[:10])}">
-<x-toc slot="aside"></x-toc>
-{''.join(s)}
+<style>{CSS}</style>
+</head><body><x-page width="wide" heading="{E(title)}" description="{E(lead)}">
+<x-chip slot="title-end" tone="{'success' if good else 'danger'}" variant="solid">{E(state)}</x-chip>
+<x-tabs accessibilityLabel="Part of the report">{''.join(f'<x-tab heading="{h}"><x-stack gap="lg">{x}</x-stack></x-tab>' for h, x in tabs if x)}</x-tabs>
 </x-page></body></html>
 """
 
@@ -408,24 +726,22 @@ def setup_of(q, mine):
             if isinstance(x, str) or mine(x)]
 
 
-def proof_line(pr, mine):
-    """One line: what the machine proved, by name. Details are on the report page."""
+def proof_line(qa, mine):
+    """One line: every technique by its full name with its numbers. The report page has the rest."""
     bits = []
-    reps = [x for x in pr.get("repro", []) if mine(x)]
-    if reps:
-        bits.append("repro test red on base, green on head" + (f" ({len(reps)})" if len(reps) > 1 else ""))
-    runs = {}  # one entry per technique name, in order; run counts only where they mean something (> 1)
-    for x in [x for x in pr.get("techniques", []) if mine(x)]:
-        try:
-            r = int(float(x.get("runs") or 0))
-        except (TypeError, ValueError):
-            r = 0
-        runs.setdefault(str(x.get("name")), []).extend([str(r)] if r > 1 else [])
-    bits += [n + (f" ({' + '.join(rs)} runs)" if rs else "") for n, rs in runs.items()]
-    mu = pr.get("mutation")
-    if mu and mu.get("score") is not None:
-        bits.append(f"mutation {mu['score']}%")
-    return "; ".join(bits)
+    red, listed = repro_state(qa, mine)
+    if listed:
+        bits.append(f"{listed} repro test{'s' if listed != 1 else ''}" + (" red before the fix, green after" if red == listed else ""))
+    for n, e in by_technique(qa, mine).items():
+        name, _, unit = tech(n)
+        name = name[0].lower() + name[1:]
+        bits.append(name + (f" ({e['runs']:,} {unit})" if e["runs"] > 1 else ""))
+    killed, total, _ = mutants(qa)
+    if total:
+        bits.append(f"mutation test ({killed} of {total} mutants killed)")
+    if (qa.get("proof") or {}).get("suites"):
+        bits.append(f"suite {qa['proof']['suites']}")
+    return ", ".join(bits)
 
 
 def qa_text(c):
@@ -434,128 +750,178 @@ def qa_text(c):
     return c.get("qa_text") or c.get("shows", "")
 
 
+def cut(x):
+    """Text for a markdown cell: one line, no pipe."""
+    return re.sub(r"\s*\n\s*", " ", str(x or "").strip()).replace("|", "\\|")
+
+
+def md_table(heads, rows):
+    return ["| " + " | ".join(heads) + " |", "|" + "---|" * len(heads)] + ["| " + " | ".join(cut(c) for c in r) + " |" for r in rows]
+
+
+def evidence_cell(qa, c):
+    """The links of one case: screenshots, videos, the bug before the fix, close-ups. Never an empty cell."""
+    out = []
+    g = grid_record(qa, c)
+    if g:
+        url = qa.get("links", {}).get(f"{c['id']}-grid")
+        out.append(f'▶ <a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{num(g.get("shots"))} screenshots</a>'
+                   if url else grid_cell(qa, c))
+    for p in plats(qa):
+        v, why = cell(qa, c, p)
+        if v and v.startswith(("http", "/api/")):
+            out.append(clip_cell(f"{PLAT.get(p, p)} video", v))
+        elif v:
+            out.append(os.path.basename(v))
+        elif p not in (g.get("platforms") or []) and (why or not g):
+            out.append(f"no {PLAT.get(p, p)}: {why}" if why else f"no {PLAT.get(p, p)} picture")
+    bf = before_src(qa, c)
+    if bf:
+        out.append(clip_cell("before the fix", bf) if bf.startswith(("http", "/api/")) else f"before: {os.path.basename(bf)}")
+    for i, st in enumerate(c.get("stills", [])):
+        src, cap = still_src(qa, c, i, st), "close-up: " + st.get("caption", "")
+        out.append(f'▶ <a href="{html.escape(src, quote=True)}" target="_blank" rel="noopener">{html.escape(cap)}</a>'
+                   if src.startswith(("http", "/api/")) else f"{cap} ({os.path.basename(src)})")
+    if not g and str(c.get("result", "")).lower().startswith("blocked"):
+        return "Not shot, see the result"
+    return " · ".join(out) or "In the report"
+
+
+CORE = ("repro", "edge", "qa", "task", "feature")
+
+
 def comment(qa, ticket=None, status="Ready for Test", mentions=()):
-    """What QA reads on the ticket, written for a QA who does not read code: status and what changed for
-    the user, the build to install, what QA has to do, setup, defects filed, one table (videos, stills and
-    watch notes all inside it), hand tests, questions for QA. Cases that only a machine checks are one line
-    under the table. Developer details (machine proof, report link) are one footer line; everything else
-    (review findings, dependencies, signing, risks, not fixed) is on the report page."""
-    ts = tickets_of(qa, ticket)
-    cases = cases_of(qa, ticket)
-    b = qa.get("build", {})
-    q = qa.get("qa", {})
-    mine = for_ticket(ticket)
+    """What a reader without context gets on the ticket, in the order they ask: who wanted what, what was wrong and
+    what is there now, what QA does, the evidence, the risks, cause and fix. Tables, one line per row. With a report
+    page, regression and smoke cases and everything for developers stay there."""
+    ts, cases, mine = tickets_of(qa, ticket), cases_of(qa, ticket), for_ticket(ticket)
+    b, q = qa.get("build", {}), qa.get("qa", {})
+    report = qa.get("report_url")
+    one = ts[0] if len(ts) == 1 else None
     hts = [h for h in q.get("hand_tests", []) if mine(h)]
-    one = ticket or len(ts) == 1
-    summary = " ".join(t["summary"] for t in ts if t.get("summary"))  # one or two sentences for QA
-    fixed = "; ".join(f for t in ts for f in t.get("fixed", []))
-    L = [(" ".join(mention(m) for m in mentions) + " ") if mentions else ""]
-    L[0] += f"**{status}.** " + (summary if summary and one else f"Fixed: {fixed}." if fixed and one
-                                 else qa.get("headline", ""))
-    L.append("")
-    if one and ts and ts[0].get("level"):
-        L += [f"**Check level:** {level_label(ts[0]['level'])}", ""]
-    L.append(f"**Build to test:** {b['qa_build']}." if b.get("qa_build") else
-             f"**Build to test:** {b.get('version', '')} ({b.get('channel', '')} {ref_text(b)}).")
-    L.append("")
-    ids = ", ".join(h["id"] for h in hts)
-    shown_ = [c for c in cases if str(c.get("kind", "")).lower() != "machine"]
-    grids = any(c.get("grid") for c in shown_)
-    videos = any(cell(qa, c, p)[0] for c in shown_ for p in plats(qa))
-    look = ("look at the screenshots and watch the videos" if grids and videos else
-            "look at the screenshots" if grids else "watch the videos")
-    L.append(f"**What QA does:** {look}, then test {ids} by hand (steps below)." if hts
-             else f"**What QA does:** {look}. Nothing to test by hand.")
-    setup = setup_of(q, mine)
-    if setup:
-        L += ["", "**Before you start:**"] + [f"- {x}" for x in setup]
-    side = [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]
-    filed = [x for x in side if x.get("ticket")]
-    fixed = [x for x in side if not x.get("ticket") and x.get("fixed_in")]
-    if filed:
-        L += ["", "**Found during testing, filed as its own ticket:**"] + [
-            f"- {x.get('ticket')}" + (" (pre-existing, not caused by this change)" if x.get("pre_existing") else "")
-            + f": {x.get('what')}" for x in filed]
-    if fixed:
-        L += ["", "**Found during testing, fixed in a commit of its own:**"] + [
-            f"- {x.get('fixed_in')}" + (" (pre-existing, not caused by this change)" if x.get("pre_existing") else "")
-            + f": {x.get('what')}" for x in fixed]
+    say = lambda v: ", ".join(v) if isinstance(v, list) else str(v or "")
+    L = [(" ".join(mention(m) for m in mentions) + " " if mentions else "") + f"**{status}.** "
+         + ((one.get("summary") or f"Fixed: {'; '.join(one['fixed']) if isinstance(one.get('fixed'), list) else say(one.get('fixed'))}.") if one
+            else qa.get("headline", ""))]
+    for t in ts:
+        if t.get("story"):
+            L += ["", ("" if one else f"**{t['id']}** ") + f"_{t['story'].strip()}_"]
+    rows = [([] if one else [t["id"]]) + [w, x, y] for t in ts for w, x, y in user_rows(t, qa)]
+    if rows:
+        lead = [] if one else ["Ticket"]
+        if any(r[-2] for r in rows):
+            L += [""] + md_table(lead + ["What the user sees", "Before", "After"], [r[:-2] + [r[-2] or "Not described", r[-1]] for r in rows])
+        else:
+            L += [""] + md_table(lead + ["Where", "What the user sees now"], [r[:-2] + r[-1:] for r in rows])
+
+    differ = design_state(qa, ts)[0]
+    if differ:
+        L += [""] + md_table(([] if one else ["Ticket"]) + ["Different from the design", "Design", "App", "Why"], [r[1:] if one else r for r in differ])
+
+    # ---- what QA does
     shown = [c for c in cases if str(c.get("kind", "")).lower() != "machine"]
     machine = [c for c in cases if str(c.get("kind", "")).lower() == "machine"]
-    P = plats(qa)
-    if shown and grids:
-        L += ["", "| # | What it shows | Result | Screenshots | Video |", "|---|---|---|---|---|"]
-    elif shown:
-        L += ["", "| # | What the video shows | Result | " + " | ".join(PLAT.get(p, p) for p in P) + " |",
-              "|---|---|---|" + "---|" * len(P)]
-    for c in shown if grids else []:
-        vids = [clip_cell(f"{c['id']} {PLAT.get(p, p)}", v) if v.startswith(("/api/", "http")) else os.path.basename(v)
-                for p in P for v in [cell(qa, c, p)[0]] if v]
-        covered = set(grid_record(qa, c).get("platforms") or [])
-        miss = [PLAT.get(p, p) + (f" ({why})" if why else "") for p in P for v, why in [cell(qa, c, p)]
-                if not v and p not in covered]
-        text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "") + \
-            (f" **Not shown on:** {'; '.join(miss)}" if miss else "") + before_text(qa, c)
-        L.append(f"| {c['id']} | {text} | {c.get('result', '')} | {grid_cell(qa, c)} | {' · '.join(vids) or '—'} |")
-        for i, st in enumerate(c.get("stills", [])):
-            src = still_src(qa, c, i, st)
-            img = f"![{c['id']} still]({src})" if src.startswith(("http", "/api/")) else f"{os.path.basename(src)} (not uploaded)"
-            L.append(f"| {c['id']} | {st.get('caption', 'close-up')} |  | {img} |  |")
-    for c in [] if grids else shown:
-        cells = []
-        for p in P:
-            v, why = cell(qa, c, p)
-            if v and (v.startswith("/api/") or v.startswith("http")):  # an attachment of this ticket, or a page
-                cells.append(clip_cell(f"{c['id']} {PLAT.get(p, p)}", v))
-            elif v:
-                cells.append(os.path.basename(v))
-            else:  # a short reason saves QA asking why; a long one is on the report page
-                cells.append(f"no video ({why})" if why and len(why) <= 40 else "no video")
-        text = qa_text(c) + (f" **Note:** {c['watch_note']}" if c.get("watch_note") else "") + before_text(qa, c)
-        L.append(f"| {c['id']} | {text} | {c.get('result', '')} | " + " | ".join(cells) + " |")
-        for i, st in enumerate(c.get("stills", [])):  # evidence too small in the video, a row of its own: never a big image
-            col = st.get("platform") or next((p for p in P if cell(qa, c, p)[0]), P[0])
-            src = still_src(qa, c, i, st)
-            img = f"![{c['id']} still]({src})" if src.startswith(("http", "/api/")) else f"{os.path.basename(src)} (not uploaded)"
-            L.append(f"| {c['id']} | {st.get('caption', 'close-up')} |  | "
-                     + " | ".join(img if p == col else "" for p in P) + " |")
-    if machine:
-        if qa.get("report_url"):
-            L += ["", f"{len(machine)} more case{'s are' if len(machine) > 1 else ' is'} checked by automated tests "
-                      "(no video, nothing for QA to do)."]
-        else:
-            L += ["", "**Also checked by automated tests** (no video, nothing for QA to do):"] + \
-                 [f"- {qa_text(c)}: {c.get('result', '')}" for c in machine]
-    for t in ts:
-        figma = str(t.get("figma", ""))
-        lines = checklist_lines(t)
-        if lines or figma:
-            L += ["", "**Checklist" + (f" ({t['id']})" if not one else "") + ":**"] + [f"- {x}" for x in lines]
-            if figma.startswith("http"):
-                L.append(f'- Design: <a href="{html.escape(figma, quote=True)}" target="_blank" rel="noopener">Figma</a>')
-            elif figma:
-                L.append("- Design: no Figma node (" + re.sub(r"(?i)^none\s*:\s*", "", figma) + ")")
-    for h in hts:
-        L += ["", f"**Test by hand, {h['id']}** ({h.get('device', '')}): {h['steps']}", "", f"**Expected:** {h['expected']}"]
+    grids = any(c.get("grid") for c in shown)
+    videos = any(cell(qa, c, p)[0] for c in shown for p in plats(qa))
+    look = ("Look at the screenshots and videos" if grids and videos else "Look at the screenshots" if grids else "Watch the videos")
+    ids = ", ".join(h["id"] for h in hts)
+    f = [("Build", b["qa_build"] if b.get("qa_build") else f"{b.get('version', '')} ({b.get('channel', '')} {ref_text(b)})"),
+         ("What to do", f"{look}, then test {ids} by hand" if hts else f"{look}. Nothing to test by hand"),
+         ("Before you start", "; ".join(setup_of(q, mine)))]
+    if one:
+        f += [("Other apps", say(one.get("other_apps"))), ("Side effects", say(one.get("side_effects")))]
+    gaps = not_checked(qa, mine)
+    f.append(("Not checked", "; ".join(f"{w} ({who} does it" + (f": {why}" if why else "") + ")" for w, who, why in gaps)))
     qs = [x for x in qa.get("questions", []) if mine(x) and audience(x) == "qa" and not x.get("answer")]
-    if qs:
-        L += ["", "**Question for you:**" if len(qs) == 1 else "**Questions for you:**"] + [f"- {x.get('q')}" for x in qs]
-    if not qa.get("report_url"):  # no page to hold the rest: keep it, short, at the end
-        rest = [f"- Not in this change: {n.get('item')}" + (f" → {n['ticket']}" if n.get("ticket") else f" ({n.get('why', '')})")
-                for t in ts for n in t.get("not_fixed", [])]
-        rest += [f"- Depends on {d.get('ticket')} ({d.get('status')})" for d in qa.get("dependencies", [])
-                 if not ticket or d.get("for", ticket) == ticket]
-        rest += [f"- Question for {x.get('owner')} ({audience(x) or '?'}): {x.get('q')}" for x in qa.get("questions", [])
-                 if mine(x) and audience(x) != "qa" and not x.get("answer")]
-        rest += [f"- Before release: {r.get('item')}: {r.get('why')}" for r in qa.get("release_blockers", []) if mine(r)]
-        rest += [f"- Risk: {r.get('risk')}: {r.get('what')}" for r in qa.get("risks", []) if mine(r)]
+    f.append(("Question for you", "; ".join(x.get("q", "") for x in qs)))
+    for t in ts:
+        tag = "" if one else f" {t['id']}"
+        figma = str(t.get("figma", ""))
+        f.append((f"Design{tag}", f'<a href="{html.escape(figma, quote=True)}" target="_blank" rel="noopener">Figma</a>'
+                  if figma.startswith("http") else ""))
+        lines = checklist_lines(t)
+        f.append((f"Check level{tag}", ". ".join(x for x in [level_label(t["level"]) if t.get("level") else "", "; ".join(lines)] if x)))
+    L += [""] + md_table(["For QA", "Details"], [[k, v] for k, v in f if v.strip()])
+    if hts:
+        L += [""] + md_table(["By hand", "Steps", "Expected"],
+                             [[h["id"] + (f", {h['device']}" if h.get("device") else ""), h["steps"], h["expected"]] for h in hts])
+
+    # ---- evidence
+    core = [c for c in shown if str(c.get("kind", "")).lower() in CORE] if report else shown
+    core = core or shown
+    if core:
+        L += [""] + md_table(["Case", "What was tried", "Result", "Evidence"],
+                             [[c["id"], qa_text(c) + (f" (note: {c['watch_note']})" if c.get("watch_note") else ""), c.get("result", ""),
+                               evidence_cell(qa, c)] for c in core])
+    more = [c for c in cases if c not in core]
+    if more and report:
+        ok = sum(1 for c in more if str(c.get("result", "")).lower().startswith("pass"))
+        L += ["", f"{len(more)} more case{'s' if len(more) != 1 else ''} (regression, smoke, automated): {ok} passed, in the report."]
+    elif machine:
+        L += ["", "Checked by automated tests: " + "; ".join(f"{qa_text(c)} ({c.get('result', '')})" for c in machine) + "."]
+
+    # ---- risks
+    risks = by_severity([r for r in qa.get("risks", []) if mine(r)])
+    if risks:
+        L += [""] + md_table(["Risk", "Level", "If it happens", "What limits it"],
+                             [[r.get("risk"), str(r.get("severity") or "not rated").capitalize(), r.get("what") or "Not described",
+                               r.get("mitigation") or "Nothing yet"] for r in risks])
+    else:
+        L += ["", "**Risks:** none found." if "risks" in qa else "**Risks:** not assessed."]
+    side = [x for x in qa.get("side_defects", []) if not ticket or x.get("for", ticket) == ticket]
+    if side:
+        L += ["", "**Also found:** " + "; ".join(
+            f"{x.get('what')} ({x.get('ticket') or ('fixed in ' + str(x['fixed_in']) if x.get('fixed_in') else 'no ticket yet')}"
+            + (", was there before this change" if x.get("pre_existing") else "") + ")" for x in side) + "."]
+
+    # ---- for who wants to know why
+    end = lambda x: str(x).strip().rstrip(".") + "."
+    ch = [c for c in qa.get("changes", []) if mine(c)]
+    if one and ch:
+        L += ["", "**Cause:** " + " ".join(end(c["root_cause"]) for c in ch if c.get("root_cause"))
+              , "", "**Fix:** " + " ".join(end(c["fix"]) for c in ch if c.get("fix"))
+              + (f" [Merge request]({one['mr']})" if str(one.get("mr", "")).startswith("http") else "")]
+    if not report:  # no page to hold the rest
+        rest = [f"not in this change: {n.get('item')} ({n.get('ticket') or n.get('why', '')})" for t in ts for n in t.get("not_fixed", [])]
+        rest += [f"depends on {d.get('ticket')} ({d.get('status')})" for d in qa.get("dependencies", []) if not ticket or d.get("for", ticket) == ticket]
+        rest += [f"question for {x.get('owner')}: {x.get('q')}" for x in qa.get("questions", []) if mine(x) and audience(x) != "qa" and not x.get("answer")]
+        rest += [f"before release: {r.get('item')} ({r.get('why')})" for r in qa.get("release_blockers", []) if mine(r)]
         if rest:
-            L += ["", "**For the team, not for QA:**"] + rest
-    line = proof_line(qa.get("proof", {}), mine)
-    dev = ([f"report <{qa['report_url']}>"] if qa.get("report_url") else []) + ([f"machine proof: {line}"] if line else [])
-    if dev:
-        L += ["", "_For developers: " + "; ".join(dev) + "_"]
+            L += ["", "**For the team:** " + "; ".join(rest) + "."]
+    line = proof_line(qa, mine)
+    if line or report:
+        L += ["", "**Proof:** " + (line + "." if line else "") + (f' <a href="{html.escape(report, quote=True)}" target="_blank" rel="noopener">Full report</a>' if report else "")]
     return "\n".join(L) + "\n"
+
+
+# Words that say nothing, and code in a text for people who do not read code.
+EMPTY_WORDS = re.compile(r"\b(seamless(ly)?|robust(ly|ness)?|leverag\w+|utili[sz]e[sd]?|delve|elevat\w+|empower\w*|comprehensive(ly)?|"
+                         r"ensur(e|es|ing)|enhanc\w+|streamlin\w+|crucial|pivotal|in order to|it is important to note|successfully)\b", re.I)
+CODE_WORDS = re.compile(r"\b[a-z]+[A-Z][A-Za-z]*\b(?<!iPhone)(?<!iPad)(?<!iOS)|\b[a-z]+_[a-z_]+\b|\b\w+\.(tsx?|jsx?|py|kt|swift)\b|\(\)|\b(null|undefined|payload|endpoint|"
+                        r"boolean|regression suite|race condition|re-?render\w*)\b")
+
+
+def rewrite(text, limit=45):
+    """What to rewrite before posting: too long to read without scrolling, empty words, code words, empty cells."""
+    out = []
+    lines = [l for l in text.splitlines() if l.strip()]
+    if len(lines) > limit:
+        out.append(f"{len(lines)} lines, at most {limit}: move cases or details to the report")
+    for l in lines:
+        plain = re.sub(r"<[^>]+>|\]\([^)]*\)|https?://\S+", " ", l)
+        for i, c in enumerate(plain.strip("| ").split("|")):
+            c = c.strip()
+            if len(c.split()) > 40:
+                out.append(f"{len(c.split())} words in one cell or line, at most 40: \"{c[:70]}...\"")
+            if l.startswith("|") and i and c in ("—", "-", "–", "Not checked"):
+                out.append(f"a cell says only \"{c}\": give the reason, or who does it")
+        if l.startswith(("**Cause:**", "**Fix:**", "**Proof:**")):
+            continue
+        for rx, why in ((EMPTY_WORDS, "says nothing"), (CODE_WORDS, "is a code word"), (re.compile("—"), "em dash")):
+            m = rx.search(plain)
+            if m:
+                out.append(f"\"{m.group(0)}\" {why}: \"{plain.strip()[:80]}\"")
+    return list(dict.fromkeys(out))
 
 
 # ---------------------------------------------------------------- merge request
@@ -668,6 +1034,24 @@ def mr(qa, ticket=None):
     return "\n".join(L) + "\n"
 
 
+def hints(text, name="the comment"):
+    for h in rewrite(text):
+        print(f"rewrite {name}: {h}", file=sys.stderr)
+
+
+def write_comments(qa, d, status, mentions):
+    """comment.md, or one comment-<ticket>.md per ticket: each reader sees only their ticket."""
+    ids = [t["id"] for t in qa.get("tickets", [])]
+    out = []
+    for t in ids if len(ids) > 1 else [None]:
+        p = os.path.join(d, f"comment-{t}.md" if t else "comment.md")
+        text = comment(qa, t, status, mentions)
+        open(p, "w").write(text)
+        hints(text, os.path.basename(p))
+        out.append(p)
+    return ", ".join(out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -751,16 +1135,14 @@ def main():
         # "report.html" lands as a new version of whichever run uploaded first.
         out = os.path.join(d, f"{a.slug}-report.html".lower())
         if a.report == "no" or (a.report == "auto" and not needs_report(qa)):
-            open(os.path.join(d, "comment.md"), "w").write(comment(qa, None, a.status, a.mention))
-            print(f"no report page (small change); comment: {os.path.join(d, 'comment.md')}")
+            print(f"no report page (small change); comment: {write_comments(qa, d, a.status, a.mention)}")
             return
         open(out, "w").write(page(qa))
         raw["report_url"] = subprocess.check_output([pub, out, f"{a.slug}-qa-report".lower(), a.visibility], text=True).strip().splitlines()[-1]
         json.dump(raw, open(a.qa, "w"), indent=1, ensure_ascii=False)
         qa = load(a.qa)
         open(out, "w").write(page(qa))
-        open(os.path.join(d, "comment.md"), "w").write(comment(qa, None, a.status, a.mention))
-        print(f"report: {raw['report_url']}\ncomment: {os.path.join(d, 'comment.md')}")
+        print(f"report: {raw['report_url']}\ncomment: {write_comments(qa, d, a.status, a.mention)}")
         return
     if a.cmd == "links":
         raw = json.load(open(a.qa))
@@ -771,6 +1153,8 @@ def main():
         sys.exit(f"no ticket {a.ticket} in {a.qa}")
     text = (page(qa, a.ticket) if a.cmd == "html" else mr(qa, a.ticket) if a.cmd == "mr"
             else comment(qa, a.ticket, a.status, a.mention))
+    if a.cmd == "comment":
+        hints(text)
     name = {"html": "report", "mr": "mr"}.get(a.cmd, "comment")
     out = a.out or os.path.join(os.path.dirname(qa["_path"]), name + (f"-{a.ticket}" if a.ticket else "")
                                 + (".html" if a.cmd == "html" else ".md"))

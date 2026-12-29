@@ -11,7 +11,7 @@
 | Network | offline at launch · drop mid-request · slow · airplane mode back off (does the queued request resume?) |
 | Interruptions | incoming call · notification banner tap · control/notification centre · keyboard open · rotation · split screen (Android) · system dialog |
 | Device | small screen · tablet · largest text size · dark mode · RTL locale · notch · Android gesture vs 3-button nav · low-end Android |
-| Platform | iOS vs Android: the same feature often has different code paths or SDK behaviour; test both |
+| Platform | iOS vs Android: the same feature often has different code paths or SDK behaviour; check the diff for both, show what differs |
 | Timing | double tap · tap during loading · fast back · pull-to-refresh during load · navigate away before a response returns |
 | White-label | brand config and flags on and off · remote config empty or missing · other brands' screens when shared code changed |
 
@@ -23,7 +23,7 @@
   `~/.config/device-slot`). Shut your own devices down when done. Six AVDs plus builds on a 32 GB machine once
   ended in a kernel panic. Put this line in every verifier brief. Run device work on a machine nobody types on.
 - TC rows: drive the device with your device tool (agent-device, Maestro, Appium, Detox) and show each row as
-  SKILL.md Step 2 says: a grid, or a clip for an interaction. Write automated e2e tests only for the Repro row
+  `evidence.md` says: a grid, or a clip for an interaction. Write automated e2e tests only for the Repro row
   and the app smoke.
 - Automated tests keep their evidence: the runner's trace (steps, screen at failure, screenshot) is the evidence
   file. Read the trace's screen dump rather than eyeballing screenshots.

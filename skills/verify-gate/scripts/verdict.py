@@ -16,11 +16,11 @@ reviewer, and records a verdict per commit that merge and ticket hooks can ask a
   verdict.py shipped <qa.json> --ref "TestFlight 6.2.8 (27)" --quote "<the user's words>"  the artifact, or the
                                                                        user says it is out; no refilm either way
 
-Stage merge: proof at the SHA, repro red on base for bugs, every case filmed on a release build of the SHA
+Stage merge: proof at the SHA, repro red on base for bugs, every case shown on a release build of the SHA
 or marked "not filmed: <why>", and what a reviewer of the merge request asks for: `changes` (root cause, fix,
 behaviour change), each risk with severity, mitigation and evidence, and no skipped test in a changed test file
-without a reason (`report.py mr` writes the description from them). Stage ready: the same cases on a local release build of the SHA, plus the
-handoff (the 7 questions QA used to ask back); it never waits for an upload. Moving the ticket (check --for
+without a reason (`report.py mr` writes the description from them). Stage ready: the same cases on the build QA gets (with `ota_first` the
+OTA, else a local release build of the SHA), plus the handoff (the 7 questions QA used to ask back). Moving the ticket (check --for
 resolve) needs that ready PASS plus `shipped`: the OTA or binary QA installs is out and is the same build.
 Team rules from ~/.config/wreck-it/config.json, all optional: `evidence: grid` (a screenshot grid per case;
 a video only with `video_reason`), `video_max_seconds`, `levels` (check levels and their checklist),
@@ -110,15 +110,36 @@ def commit_time(qa):
 
 
 def proved_at(qa):
-    """When the passing `prove` finished. Evidence is shot after it: a grid or clip made before the proof
-    passed was made before anyone knew the commit would stand, and a fix from the proof or a code review
-    would leave it showing other code."""
+    """When the passing `prove` finished, or 0. Shots may be older than this: what counts is that proof and shots
+    are of the same commit. A fix makes a new commit, and the shots of the old one are refused by their age."""
     log = rel(qa, (qa.get("proof") or {}).get("log", "proof.log"))
     try:
         m = re.search(r"^proved_at=(\d+)", open(log, errors="ignore").read(4000), re.M)
     except OSError:
         return 0
     return int(m.group(1)) if m else 0
+
+
+def proof_gap(qa):
+    """Why the proof does not stand for build.commit yet, or None."""
+    pr = qa.get("proof") or {}
+    log = rel(qa, pr.get("log", "proof.log"))
+    if not os.path.exists(log):
+        return "`prove` has not run"
+    head = open(log, errors="ignore").read(4000)
+    m = re.search(r"^sha=(\w+)", head, re.M)
+    want = (qa.get("build") or {}).get("commit", "")
+    try:
+        want = full_sha(want, cwd=pr.get("cwd")) if want else ""
+    except (Exception, SystemExit):
+        pass
+    if not m or (want and not m.group(1).startswith(want) and not want.startswith(m.group(1))):
+        return f"`prove` ran at {m.group(1)[:10] if m else '?'}, build.commit is {want[:10]}"
+    if not re.search(r"^exit=0$", head, re.M) or not proved_at(qa):
+        return "`prove` failed at this commit"
+    if any(r != ("fail", "pass") for r in repro_runs(log).values()):
+        return "a repro test is not red on base and green on the fix"
+    return None
 
 
 def repro_runs(log):
@@ -669,32 +690,9 @@ def fingerprint_skipped_for_js(qa, want=None):
     return want == "ota"
 
 
-def shot_too_early(qa, case, plats, out, pt):
-    """Order: prove, then code review if one is due, then shoot. Evidence from before the passing prove
-    is a writer's preview, not proof; shoot it again on the frozen commit."""
-    if not pt:
-        return
-    when = []
-    if case.get("grid"):
-        side = rel(qa, case["grid"])
-        try:
-            when.append(("grid", float(json.load(open(side)).get("first_shot") or 0)))
-        except (OSError, ValueError):
-            pass
-    for p in plats:
-        v = str(case.get(p) or "")
-        if v and not v.lower().startswith("not filmed") and os.path.exists(rel(qa, v)):
-            when.append((f"{p} clip", os.path.getmtime(rel(qa, v))))
-    for what, t in when:
-        if t and t < pt - 1:
-            out.append(f"{case['id']}: {what} was made before `verdict.py prove` passed at this commit; "
-                       f"prove first (and review, when due), then shoot")
-
-
 def check_cases(qa, out, stage):
     cases = qa.get("cases", [])
     ct = commit_time(qa)
-    pt = proved_at(qa)
     plats = qa.get("platforms", ["ios", "android"])
     grid_mode = evidence_mode() == "grid"
     lv = levels()
@@ -728,7 +726,6 @@ def check_cases(qa, out, stage):
             if not got:
                 out.append(f"{c.get('id')}: " + ("no evidence: a screenshot grid (`grid.py`), or a video with video_reason"
                                                   if grid_mode else "not filmed on any platform"))
-            shot_too_early(qa, c, plats, out, pt)
             if c.get("before") and not os.path.exists(rel(qa, c["before"])):
                 out.append(f"{c['id']}: before {c['before']} does not exist")
             if tid in filmed:
@@ -739,7 +736,7 @@ def check_cases(qa, out, stage):
         spec = ticket_level_spec(lv, t) if lv else {}
         t_machine = spec.get("machine_only") is True
         kinds = {c.get("kind") for c in cases if (c.get("ticket") or tid) == tid}
-        if t.get("kind") == "bug" and not t_machine and "Repro" not in kinds:
+        if t.get("kind") == "bug" and not t_machine and "Repro" not in kinds and not repro_by_hand(qa, tid, len(tickets)):
             out.append(f"{tid}: bug without a Repro case (the reported steps, shown on the fixed build)")
         if stage == "ready" and not t_machine:
             need = spec.get("platforms", "all")
@@ -753,6 +750,16 @@ def check_cases(qa, out, stage):
                     out.append(f"{tid}: nothing shown on {', '.join(miss)} and no platform_note saying why")
     if not machine_only and not [c for c in cases if c.get("kind") == "Smoke"]:
         out.append("no Smoke case (the app's main journey still works on this build)")
+
+
+def repro_by_hand(qa, tid, ntickets):
+    """`doctor.py --write` moved the Repro case to a hand test because the team's config says a person does it
+    (`needs`: "hand: <why>"), and a repro test still shows the bug red on base."""
+    needs = config().get("needs") or {}
+    mine = lambda x: x.get("ticket") == tid or (ntickets == 1 and not x.get("ticket"))
+    return any(mine(h) and h.get("kind") == "Repro" and str(needs.get(h.get("need"), "")).lower().startswith("hand:")
+               for h in (qa.get("qa") or {}).get("hand_tests", [])) and \
+        any(mine(r) for r in (qa.get("proof") or {}).get("repro", []))
 
 
 def diff_needs(qa, tid, lv):
@@ -925,6 +932,8 @@ def next_steps(qa, out, stage):
                      "--channel <ch>`; build.channel ota, build.ref the update id; the evidence is shot on it")
     if any("level" in x or "checklist" in x for x in out):
         steps.append("writer: set tickets[].level and answer its checklist (pass: <case id> or n/a: <why>)")
+    if not (qa.get("doctor") or {}).get("at") and any(c.get("needs") for c in qa.get("cases", [])):
+        steps.append("verifier: `doctor.py qa.json --write`: can this setup run every case? What it can not goes to a person now")
     left = [c.get("id") for c in qa.get("cases", []) if c.get("kind") != "Machine"
             and str(c.get("result", "")).lower() not in PASSES]
     if left:
@@ -960,7 +969,56 @@ def batch_split(qa):
     return None
 
 
+TICKET_SAYS = {
+    "story": "tickets[].story: As a <who>, I want <what>, so that <why>",
+    "user_sees": "tickets[].user_sees: rows of {where, before, after}, in screen words",
+    "other_apps": "tickets[].other_apps: which other apps change and the case that shows it, or 'none: <why>'",
+    "side_effects": "tickets[].side_effects: what else changes for a user, or 'none: <why>'",
+    "mr": "tickets[].mr: the merge request link",
+}
+
+
+def check_comment(qa, out):
+    """config.json `comment_requires`: what the ticket comment must say, checked before it is written. A list for
+    every ticket, or one per level: {"small": ["user_sees"], "*": [...]}."""
+    rule = config().get("comment_requires") or []
+    for t in qa.get("tickets", []):
+        need = rule.get(t.get("level"), rule.get("*", [])) if isinstance(rule, dict) else rule
+        for k in need:
+            v = t.get(k)
+            if k == "not_checked":
+                if not isinstance(qa.get("not_checked"), list):
+                    v = "not_checked: rows of {what, who, why} (an empty list says all was checked)"
+                    if v not in out:
+                        out.append(v)
+            elif k == "user_sees":
+                rows = v if isinstance(v, list) else []
+                if not rows or any(not str(r.get(x) or "").strip(" -—") for r in rows for x in ("before", "after")):
+                    out.append(f"{t['id']}: {TICKET_SAYS[k]}")
+            elif not str(v or "").strip(" -—"):
+                out.append(f"{t['id']}: {TICKET_SAYS.get(k, 'tickets[].' + k)} missing")
+    for n in qa.get("not_checked") or []:
+        for k in ("what", "who"):
+            if not str(n.get(k) or "").strip(" -—"):
+                out.append(f"not_checked '{n.get('what', '?')}': '{k}' missing")
+
+
+def check_design(qa, out):
+    """A ticket whose design file is here: no text differs and no screen is missing in silence (design_check.py)."""
+    import importlib.util
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "wreck-it", "scripts", "design_check.py")
+    if not os.path.exists(p):
+        return
+    spec = importlib.util.spec_from_file_location("wreckit_design", os.path.realpath(p))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    for t in qa.get("tickets", []):
+        out += m.problems(qa, t, config())
+
+
 def check_handoff(qa, out):
+    check_comment(qa, out)
+    check_design(qa, out)
     b = qa.get("build", {})
     for k in ("version", "channel", "bundle", "commit") + (() if b.get("channel") == "local" else ("ref",)):
         if not b.get(k):
@@ -1399,7 +1457,10 @@ def toolchain(commands, run):
     return ", ".join(got)
 
 
-def prove(qa, pr, log):
+def prove(qa, pr, log, quick=False):
+    """`quick` is for a round of fixes: the repros and `proof.quick` (the tests near the change) only, written to
+    a log of its own that no stage reads. The round ends with a full prove."""
+    main_cmd = pr.get("quick") or "" if quick else pr["command"]
     cwd = pr.get("cwd") or os.getcwd()
     top = git("rev-parse", "--show-toplevel", cwd=cwd)
     rel_cwd = os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
@@ -1407,7 +1468,7 @@ def prove(qa, pr, log):
     sha = full_sha(want, cwd=top)
     import shlex
     real_top = os.path.realpath(top)
-    for cmd in [pr.get("setup", ""), pr["command"]] + [x.get("command", "") for x in pr.get("repro", [])]:
+    for cmd in [pr.get("setup", ""), main_cmd] + [x.get("command", "") for x in pr.get("repro", [])]:
         try:
             words = shlex.split(cmd or "")
         except ValueError:
@@ -1443,20 +1504,21 @@ def prove(qa, pr, log):
                 sys.exit(f"{log}: proof.setup exited {sc} in the worktree of {sha[:10]}")
             wt.keep_setup()
         wt.reset()
-        tools = toolchain([pr.get("setup", ""), pr["command"]] + [x.get("command", "") for x in pr.get("repro", [])], run)
-        rc, out = run(pr["command"])
+        tools = toolchain([pr.get("setup", ""), main_cmd] + [x.get("command", "") for x in pr.get("repro", [])], run)
+        rc, out = run(main_cmd) if main_cmd else (0, "")
         lines, rep_ok = repro_on_base(qa, pr, wt, rel_cwd, run)
     finally:
         wt.close()
     with open(log, "w") as f:
         f.write(f"sha={sha}\nexit={rc}\nisolated=worktree\nwreckit={skill_version()}\nseconds={time.time() - t:.0f}\n"
                 f"proved_at={time.time():.0f}\n"
-                f"cloned={','.join(wt.cloned)}\ntoolchain={tools}\ncommand={pr['command']}\n" +
+                f"cloned={','.join(wt.cloned)}\ntoolchain={tools}\ncommand={main_cmd}\n" + ("quick=1\n" if quick else "") +
                 "".join(l for l in lines if l.startswith("repro\t")) + setup +
                 f"---- output\n{out}\n" + "".join(l for l in lines if not l.startswith("repro\t")))
     print(f"{log}: exit {rc} at {sha[:10]} ({time.time() - t:.0f}s, isolated worktree)" +
           "".join(f"\n  {l.split(chr(9))[3].strip()}: base {l.split(chr(9))[1]}, head {l.split(chr(9))[2]}"
-                  for l in lines if l.startswith("repro\t")))
+                  for l in lines if l.startswith("repro\t")) +
+          ("\nquick: counts for no stage; run `prove` without --quick before you shoot or record" if quick else ""))
     sys.exit(rc or (0 if rep_ok else 3))
 
 
@@ -1518,6 +1580,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("prove"); s.add_argument("qa")
+    s.add_argument("--quick", action="store_true", help="between fixes: only the repros and proof.quick; counts for no stage")
     s = sub.add_parser("status"); s.add_argument("qa"); s.add_argument("--stage", default="ready")
     s = sub.add_parser("record"); s.add_argument("qa"); s.add_argument("--stage", required=True, choices=["merge", "ready"])
     s.add_argument("--verifier", required=True)
@@ -1634,7 +1697,12 @@ def main():
         import signal
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # run the `finally` that drops the worktree
             signal.signal(sig, lambda n, f: sys.exit(128 + n))
-        prove(qa, pr, rel(qa, pr.get("log", "proof.log")))
+        log = rel(qa, pr.get("log", "proof.log"))
+        if a.quick:
+            if not (pr.get("quick") or [x for x in pr.get("repro", []) if x.get("command") and x.get("files")]):
+                sys.exit("prove --quick: no repro and no proof.quick to run")
+            log = os.path.splitext(log)[0] + "-quick.log"
+        prove(qa, pr, log, a.quick)
 
     if a.cmd == "status":
         qa = load_qa(a.qa)

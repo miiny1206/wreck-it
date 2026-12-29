@@ -7,8 +7,8 @@
 
 <reviewer> is a Claude Code subagent id (Agent tool), a Codex session id, or the path to a session transcript
 (.jsonl) under ~/.claude/projects, ~/.codex/sessions or a directory in $WRECKIT_TRANSCRIPT_ROOTS (colon-separated,
-for other agent harnesses that write JSONL transcripts). The review file is not trusted on its own: verdict.py
-reads the transcript again and checks the message hash.
+for other agent harnesses that write JSONL transcripts). The answer is read from the transcript, so nobody
+retypes it. verdict.py does not ask for a review: who needs one is in the verify-gate skill.
 """
 import glob
 import hashlib

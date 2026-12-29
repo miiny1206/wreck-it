@@ -134,7 +134,15 @@ class Gate(unittest.TestCase):
         os.makedirs(d, exist_ok=True)
         self.qa_path = os.path.join(d, "qa.json")
         json.dump(q, open(self.qa_path, "w"), indent=1)
+        self.shot_later()
         return q
+
+    def shot_later(self):
+        """The fixture writes its clips before `prove` runs. Dated an hour ahead they count as shot after it, so
+        the suite does not fail on a slow machine; the tests about early shots set their own dates."""
+        d, t = os.path.join(self.tmp, "qa", "clips"), time.time() + 3600
+        for f in os.listdir(d) if os.path.isdir(d) else []:
+            os.utime(os.path.join(d, f), (t, t))
 
     def run_v(self, *a):
         return subprocess.run([sys.executable, VERDICT, *a], capture_output=True, text=True, env=self.env)
@@ -778,22 +786,57 @@ class Report(Gate):
     def rep(self, *a):
         return subprocess.run([sys.executable, REPORT, *a], capture_output=True, text=True, env=self.env)
 
-    def test_comment_is_lean_and_per_ticket(self):
+    def edit(self, f):
         q = json.load(open(self.qa_path))
-        q["report_url"] = "https://r.example/x"
+        f(q)
         json.dump(q, open(self.qa_path, "w"))
-        r = self.rep("comment", self.qa_path, "--ticket", "APP-1")
+
+    def comment(self, *a):
+        r = self.rep("comment", self.qa_path, *a)
         self.assertEqual(r.returncode, 0, r.stderr)
-        out = open(r.stdout.strip()).read()
+        return open(r.stdout.strip()).read(), r.stderr
+
+    def test_comment_is_lean_and_per_ticket(self):
+        self.edit(lambda q: q.update(report_url="https://r.example/x"))
+        out, _ = self.comment("--ticket", "APP-1")
         self.assertIn("Fixed: empty input no longer crashes.", out)
-        self.assertIn("_For developers: report <https://r.example/x>; machine proof: repro test red on base, green on head; "
-                      "property (200 runs); mutation 91%_", out)
-        self.assertIn("**What QA does:** watch the videos. Nothing to test by hand.", out)
-        self.assertIn("Which device do you test on?", out)
-        self.assertIn("Use any phone", out)
-        for gone in ("Should the icon be white?", "APP-2 only question", "fuzz", "APP-9", "first tap", "old cache",
-                     "APP-2 setup only"):
+        self.assertIn("**Proof:** 1 repro test, property-based test (200 random inputs), mutation test (37 of 40 mutants killed).", out)
+        self.assertIn('href="https://r.example/x"', out)
+        self.assertIn("| What to do | Watch the videos. Nothing to test by hand |", out)
+        self.assertIn("| Question for you | Which device do you test on? |", out)
+        self.assertIn("| Before you start | Use any phone |", out)
+        self.assertIn("| first tap | Not rated | slow | Nothing yet |", out, "the risk is on the ticket")
+        for gone in ("Should the icon be white?", "APP-2 only question", "fuzz", "APP-9", "old cache", "APP-2 setup only"):
             self.assertNotIn(gone, out, gone + " belongs on the report page or another ticket")
+
+    def test_comment_starts_with_the_story_then_before_and_after(self):
+        def f(q):
+            q["tickets"][0].update(story="As a shopper, I want to send an empty form, so that I can start over.",
+                                   summary="An empty form works.", mr="https://g.example/1", other_apps="none: this app only",
+                                   user_sees=[{"where": "Form", "before": "The app closes", "after": "The form stays open"}])
+            q["cases"][0]["ticket"] = "APP-1"
+            q["not_checked"] = [{"what": "real iPhone", "who": "Ann", "why": "none here"}]
+            q["risks"] = [{"risk": "small", "severity": "low", "what": "w", "mitigation": "m"},
+                          {"risk": "big", "severity": "high", "what": "w", "mitigation": "m"}]
+        self.edit(f)
+        out, hints = self.comment("--ticket", "APP-1")
+        at = [out.index(x) for x in ("**Ready for Test.** An empty form works.", "_As a shopper", "| Form | The app closes | The form stays open |",
+                                     "| For QA |", "| Case |", "| big | High |", "| small | Low |", "**Cause:** json.loads got an empty string.",
+                                     "[Merge request](https://g.example/1)", "**Proof:**")]
+        self.assertEqual(at, sorted(at), "the order a reader asks in")
+        self.assertIn("| Not checked | real iPhone (Ann does it: none here) |", out)
+        self.assertIn("| Other apps | none: this app only |", out)
+        for l in [l for l in out.splitlines() if l.startswith("|") and not l.startswith("|---")]:
+            self.assertFalse([c for c in l.strip("|").split("|") if c.strip() in ("", "-", "—")], "an empty cell: " + l)
+        self.assertEqual(hints, "")
+
+    def test_comment_says_what_to_rewrite(self):
+        self.edit(lambda q: q["tickets"][0].update(summary="A robust fix of parseInput " + "word " * 45))
+        _, hints = self.comment("--ticket", "APP-1")
+        for x in ('"robust" says nothing', '"parseInput" is a code word', "at most 40"):
+            self.assertIn(x, hints)
+        self.edit(lambda q: q["tickets"][0].update(summary="The list stays on iPhone and iOS."))
+        self.assertEqual(self.comment("--ticket", "APP-1")[1], "")
 
     def test_mr_description_has_the_four_parts_for_one_ticket(self):
         q = json.load(open(self.qa_path))
@@ -838,10 +881,10 @@ class Report(Gate):
         out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
         self.assertIn("**Ready for Test.** Empty input works again.", out)
         self.assertNotIn("Fixed: empty input", out)
-        still = [l for l in out.splitlines() if "![C1 still](/api/v3/attachments/1/content)" in l]
-        self.assertTrue(still and still[0].startswith("| C1 | zoom |"), "a still is a table row, never a loose image")
-        row = [l for l in out.splitlines() if l.startswith("| C1 |") and "still" not in l][0]
-        self.assertIn("**Note:** the driver relaunched the app", row)
+        row = [l for l in out.splitlines() if l.startswith("| C1 |")]
+        self.assertEqual(len(row), 1, "one row per case")
+        self.assertIn('href="/api/v3/attachments/1/content" target="_blank" rel="noopener">close-up: zoom</a>', row[0])
+        self.assertIn("(note: the driver relaunched the app)", row[0])
 
     def test_plain_text_for_qa_and_machine_cases_out_of_the_table(self):
         q = json.load(open(self.qa_path))
@@ -853,7 +896,7 @@ class Report(Gate):
         self.assertIn("Open the app and type nothing", out)
         self.assertNotIn("POST /x", out)
         self.assertNotIn("| M1 |", out)
-        self.assertIn("1 more case is checked by automated tests", out)
+        self.assertIn("1 more case (regression, smoke, automated): 1 passed, in the report.", out)
 
     def test_without_a_report_page_nothing_is_lost(self):
         out = open(self.rep("comment", self.qa_path, "--ticket", "APP-1").stdout.strip()).read()
@@ -861,13 +904,49 @@ class Report(Gate):
             self.assertIn(kept, out, kept + " has no report page to live on")
         self.assertNotIn("APP-2 only question", out)
 
-    def test_html_renders_per_ticket(self):
+    def page(self, *a):
         out = os.path.join(self.tmp, "r.html")
-        r = self.rep("html", self.qa_path, "--ticket", "APP-1", "--out", out)
+        r = self.rep("html", self.qa_path, "--out", out, *a)
         self.assertEqual(r.returncode, 0, r.stderr)
-        page = open(out).read()
+        return open(out).read()
+
+    def test_html_renders_per_ticket(self):
+        page = self.page("--ticket", "APP-1")
         self.assertIn("Should the icon be white?", page)
-        self.assertIn("property", page)
+        self.assertIn("Property-based test", page)
+        self.assertNotIn("Fuzz test", page, "the technique of another ticket")
+
+    def test_report_opens_on_the_numbers_and_names_every_technique(self):
+        names = {"property": "Property-based test", "fuzz": "Fuzz test", "model": "Model-based test", "simulation": "Deterministic simulation",
+                 "metamorphic": "Metamorphic test", "golden": "Golden master test", "contract": "Contract test",
+                 "differential": "Differential test", "authz": "Access matrix test"}
+        self.edit(lambda q: (q["proof"].update(suites="app 412/412", techniques=[
+            {"name": n, "target": "t", "runs": 1000 + i, "result": "pass", "found": "a freeze" if n == "fuzz" else ""}
+            for i, n in enumerate(names)] + [{"name": "fuzz", "target": "u", "runs": 500, "result": "pass"}])))
+        self.prove()
+        page = self.page()
+        tabs = re.findall(r'<x-tab heading="([^"]+)">', page)
+        self.assertEqual(tabs, ["Overview", "Screens", "Tests", "Risks", "For QA", "Changes"])
+        first, tests = page[page.index('heading="Overview"'):page.index('heading="Screens"')], page[page.index('heading="Tests"'):page.index('heading="Risks"')]
+        self.assertLess(first.index("<x-kpi "), first.index("<x-table"), "the numbers come first")
+        for n in names.values():
+            self.assertIn(f'<x-kpi heading="{n}"', first)
+            self.assertIn(n, tests)
+        self.assertIn('<x-kpi heading="Fuzz test" value="1,501">inputs in 2 tests', first)
+        self.assertIn('<x-kpi heading="Mutants killed" value="37/40">', first)
+        self.assertIn('<x-kpi heading="Repro tests" value="1">red before the fix, green after', first)
+        self.assertIn('value="412/412"', first)
+        self.assertIn("a freeze", tests)
+
+    def test_report_claims_nothing_that_did_not_run(self):
+        self.edit(lambda q: (q["proof"].update(mutation=None, techniques=[]), q["cases"][0].update(result="BLOCKED: no test order")))
+        page = self.page()
+        self.assertNotIn("Mutants killed", page)
+        self.assertIn('<x-kpi heading="Repro tests" value="0/1">', page, "prove has not run")
+        over = page[page.index('heading="Overview"'):page.index('heading="Screens"')]
+        self.assertIn("Blocked", over)
+        self.assertIn("no test order", over, "a case that did not pass is on the first tab")
+        self.assertIn("1 of 2 cases pass", page)
 
 
 LEVELS = {
@@ -909,7 +988,7 @@ class TeamRules(Gate):
         page = os.path.join(d, name + ".html")
         rec = {"case": name, "build": build or f"OTA upd-1, commit {(sha or self.head)[:7]}", "result": result,
                "rows": ["NL", "BE"], "devices": ["Pixel", "iPhone SE"], "platforms": list(platforms), "shots": 4,
-               "first_shot": first_shot or time.time() + 1, "failed": 0}
+               "first_shot": first_shot or time.time() + 3600, "failed": 0}
         open(page, "w").write(f'<html>grid {name}<script type="application/json" id="grid-record">{json.dumps(rec)}</script></html>')
         rec.update({"composed": time.time(), "page": name + ".html",
                     "sha256": hashlib.sha256(open(page, "rb").read()).hexdigest()})
@@ -971,15 +1050,22 @@ class TeamRules(Gate):
         self.requa(cases=self.cases(c1=self.grid("C1", first_shot=1000.0)))
         self.assert_issue(self.record("merge"), "screenshots taken before the commit")
 
-    def test_evidence_shot_before_prove_passed(self):
-        """The writer films its own fix, then the proof runs: the shots predate the commit standing."""
+    def test_shots_may_be_older_than_the_proof_of_the_same_commit(self):
+        """Proof and shots run side by side: what counts is the commit, not which of the two ended first."""
         self.config()
         self.grid_qa()
         log = os.path.join(self.tmp, "qa", "proof.log")
         body = open(log).read()
         self.assertRegex(body, r"(?m)^proved_at=\d+$")
-        open(log, "w").write(re.sub(r"(?m)^proved_at=\d+$", f"proved_at={int(time.time()) + 3600}", body))
-        self.assert_issue(self.record("merge"), "made before `verdict.py prove` passed")
+        open(log, "w").write(re.sub(r"(?m)^proved_at=\d+$", f"proved_at={int(time.time()) + 7200}", body))
+        self.ok(self.record("merge"))
+
+    def test_what_the_comment_must_say_can_depend_on_the_level(self):
+        self.config(comment_requires={"small": ["mr"], "*": ["story"]})
+        self.grid_qa()
+        out = self.record("ready").stdout
+        self.assertIn("tickets[].story", out)
+        self.assertNotIn("tickets[].mr", out)
 
     def test_before_shot_on_base_is_kept_and_must_exist(self):
         """The before is shot while reproducing, long before prove: it is not refused for its age."""
@@ -1416,10 +1502,51 @@ class GridScript(unittest.TestCase):
         self.assertEqual(rec["rows"], ["NL", "BE"])
         self.assertEqual(rec["sha256"], hashlib.sha256(open(os.path.join(self.g, "C1.html"), "rb").read()).hexdigest())
         self.assertEqual(page.count("data:image/"), 6, "the screenshots are inside the page")
-        self.assertLess(page.index(">Figma<"), page.index(">Pixel 360dp<"), "the design sits first, beside the screens")
-        self.assertEqual(page.count("<x-table>"), 1, "every screen of the case in one table")
+        self.assertLess(page.index(">Pixel 360dp<"), page.index(">Figma<"), "before, after, then the design")
         self.assertIn('href="https://kit.example/v2/kit.css"', page, "the page is drawn with html-kit")
         self.assertIn("price on one line", page)
+
+    def png(self, name, body=b"other"):
+        p = os.path.join(self.d, name)
+        open(p, "wb").write(PNG + body)
+        return p
+
+    def test_before_after_and_design_stand_on_one_line(self):
+        self.add("NL", "Figma", "design")
+        self.add("NL", "Pixel", "android")
+        shot, self.shot = self.shot, self.png("old.png")
+        os.utime(self.shot, (1577836800, 1577836800))
+        self.add("NL", "Pixel", "android", "--before")
+        self.assertEqual(self.compose().returncode, 0)
+        rec = json.load(open(os.path.join(self.g, "C1.json")))
+        page = open(os.path.join(self.g, "C1.html")).read()
+        self.assertEqual((rec["shots"], rec["before"], rec["design"]), (1, 1, ["Figma"]))
+        self.assertGreater(rec["first_shot"], 1577836800, "a before shot is as old as the bug")
+        at = [page.index(f">{x}</x-chip>") for x in ("Before", "After", "Design")]
+        self.assertEqual(at, sorted(at))
+        self.assertEqual([p["side"] for p in rec["pictures"]], ["design", "after", "before"])
+        r = self.g_run("reset", self.g, "C1")
+        self.assertIn("kept 2", r.stdout)
+        self.assertNotEqual(self.compose().returncode, 0, "the fix is not shown any more")
+        self.shot = shot
+        self.add("NL", "Pixel", "android")
+        self.assertEqual(self.compose().returncode, 0)
+
+    def test_the_same_picture_before_and_after_needs_a_reason(self):
+        self.add("NL", "Pixel", "android", "--before")
+        self.add("NL", "Pixel", "android")
+        r = self.compose()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("the same picture", r.stderr)
+
+    def test_many_states_are_tabs_and_a_mark_must_fit(self):
+        for row in ("A", "B", "C"):
+            self.add(row, "Figma", "design")
+            self.add(row, "Pixel", "android", "--mark", "0.1,0.1,0.5,0.2")
+        self.assertEqual(self.compose().returncode, 0)
+        self.assertEqual(open(os.path.join(self.g, "C1.html")).read().count("<x-tab "), 3)
+        r = self.g_run("add", self.g, "C1", "--row", "A", "--device", "P", "--platform", "ios", "--shot", self.shot, "--mark", "0.9,0,0.5,1")
+        self.assertNotEqual(r.returncode, 0)
 
     def test_failing_shot_cannot_compose_as_pass(self):
         self.add("NL", "Pixel", "android", "--fail", "--note", "label cut off")
@@ -1473,14 +1600,11 @@ class ReportGrid(Gate):
         r = subprocess.run([sys.executable, REPORT, "comment", self.qa_path], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = open(r.stdout.strip()).read()
-        self.assertIn("**Check level:** Medium", out)
-        self.assertIn("**What QA does:** look at the screenshots. Nothing to test by hand.", out)
-        self.assertIn('| C1 | Open the cart | Pass | ▶ <a href="https://h.example/c1" target="_blank" rel="noopener">'
-                      'screenshots: 2 states × 2 devices</a> | — |', out)
-        self.assertIn("- Keyboard: ✅ (C1)", out)
-        self.assertIn("- Guest / login / logout: N/A (no account data)", out)
-        self.assertIn('- Design: <a href="https://figma.com/n" target="_blank" rel="noopener">Figma</a>', out)
-        self.assertIn("APP-9 (pre-existing, not caused by this change): Logo blurry", out)
+        self.assertIn("| Check level | Medium. Keyboard: ✅ (C1); Guest / login / logout: N/A (no account data) |", out)
+        self.assertIn("| What to do | Look at the screenshots. Nothing to test by hand |", out)
+        self.assertIn('| C1 | Open the cart | Pass | ▶ <a href="https://h.example/c1" target="_blank" rel="noopener">4 screenshots</a> |', out)
+        self.assertIn('| Design | <a href="https://figma.com/n" target="_blank" rel="noopener">Figma</a> |', out)
+        self.assertIn("Logo blurry (APP-9, was there before this change)", out)
         page = os.path.join(self.tmp, "r.html")
         r = subprocess.run([sys.executable, REPORT, "html", self.qa_path, "--out", page], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1495,19 +1619,261 @@ class ReportGrid(Gate):
                 links={"C1-grid": "https://h.example/c1"})
         r = subprocess.run([sys.executable, REPORT, "comment", self.qa_path], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("**Not shown on:** iOS (iOS has no such screen)", open(r.stdout.strip()).read())
+        self.assertIn("no iOS: iOS has no such screen", open(r.stdout.strip()).read())
         page = os.path.join(self.tmp, "r.html")
         r = subprocess.run([sys.executable, REPORT, "html", self.qa_path, "--out", page], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         html_ = open(page).read()
-        self.assertEqual(html_.count("in the screenshots"), 1, "Android only")
         self.assertIn("iOS not filmed: iOS has no such screen", html_)
 
 
 SCRIPTS = os.path.join(HERE, "..", "skills", "wreck-it", "scripts")
+GATE = os.path.join(HERE, "..", "skills", "verify-gate", "scripts")
+
+
+class Flow(Gate):
+    """What costs an hour at the gate is refused when it happens: a shot before the proof, a label of another
+    build, a case nobody can run."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["WRECKIT_KIT_URL"] = "https://kit.example/v2"
+        self.std_repo()
+        self.qa()
+        self.g = os.path.join(self.tmp, "qa", "evidence", "grids")
+        self.shot = os.path.join(self.tmp, "s.png")
+        open(self.shot, "wb").write(PNG)
+
+    def run_s(self, path, *a):
+        return subprocess.run([sys.executable, path, *a], capture_output=True, text=True, env=self.env)
+
+    def add(self, *a, shot=None):
+        return self.run_s(GRID, "add", self.g, "C1", "--row", "NL", "--device", "P", "--platform", "ios", "--shot", shot or self.shot, *a)
+
+    def config(self, **c):
+        d = os.path.join(self.home, ".config", "wreck-it")
+        os.makedirs(d, exist_ok=True)
+        json.dump(c, open(os.path.join(d, "config.json"), "w"))
+
+    def edit(self, f):
+        q = json.load(open(self.qa_path))
+        f(q)
+        json.dump(q, open(self.qa_path, "w"))
+
+    def test_a_shot_older_than_the_commit_is_refused_when_it_is_added(self):
+        self.assertEqual(self.add().returncode, 0, "the proof may still be running")
+        os.utime(self.shot, (1000, 1000))
+        self.assert_issue(self.add(), "shows older code")
+        self.assertEqual(self.add("--before").returncode, 0, "the bug on base is older than the fix")
+
+    def test_a_failed_proof_is_no_proof(self):
+        self.edit(lambda q: q["proof"].update(command="false"))
+        self.assertNotEqual(self.prove().returncode, 0)
+        self.assert_issue(self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "agent-fresh"), "exited")
+
+    def test_quick_proves_the_repro_and_counts_for_nothing(self):
+        self.edit(lambda q: q["proof"].update(command="touch ran-the-suite && false"))
+        r = self.run_v("prove", self.qa_path, "--quick")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("base fail, head pass", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "qa", "proof.log")))
+        self.assertIn("quick=1", open(os.path.join(self.tmp, "qa", "proof-quick.log")).read())
+        self.assert_issue(self.add(), "`prove` has not run")
+        self.assertNotEqual(self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "v").returncode, 0)
+
+    def test_the_label_comes_from_qa_json_and_a_wrong_one_is_refused(self):
+        self.assertEqual(self.prove().returncode, 0)
+        self.add()
+        r = self.run_s(GRID, "compose", self.g, "C1", "--result", "Pass", "--build", "commit 1234567")
+        self.assert_issue(r, "does not name commit")
+        r = self.run_s(GRID, "compose", self.g, "C1", "--result", "Pass")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.load(open(os.path.join(self.g, "C1.json")))
+        self.assertIn(self.head[:10], rec["build"])
+        self.assertEqual((rec["shows"], rec["expected"]), ("empty input", "no crash"))
+
+    def test_doctor_gives_what_cannot_run_to_a_person(self):
+        self.config(needs={"real order": "hand: no test payment", "login": {"cmd": "echo no session; exit 1"}, "phone": "yes"})
+        self.assertEqual(self.prove().returncode, 0)
+        self.edit(lambda q: q["cases"][0].update(needs=["real order", "phone"]))
+        self.edit(lambda q: q["cases"].append({"id": "E1", "kind": "Edge", "shows": "x", "expected": "y", "needs": ["login", "moon"]}))
+        r = self.run_s(os.path.join(GATE, "doctor.py"), self.qa_path, "--write")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("NO    login: no session", r.stdout)
+        self.assertIn("NO    moon: say how to check it", r.stdout)
+        q = json.load(open(self.qa_path))
+        self.assertEqual([c["id"] for c in q["cases"]], ["S1", "E1"])
+        self.assertEqual((q["qa"]["hand_tests"][0]["id"], q["qa"]["hand_tests"][0]["why"]), ("C1", "no test payment"))
+        self.edit(lambda q: q["cases"].pop())
+        self.assertEqual(self.run_s(os.path.join(GATE, "doctor.py"), self.qa_path).returncode, 0)
+        r = self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "v")
+        self.assertNotIn("without a Repro case", r.stdout, "a person does it, and the repro test shows the bug")
+
+    def test_a_repro_moved_by_hand_without_the_team_saying_so_still_counts_as_missing(self):
+        self.assertEqual(self.prove().returncode, 0)
+        self.edit(lambda q: (q["cases"].pop(0), q["qa"]["hand_tests"].append(
+            {"id": "C1", "kind": "Repro", "need": "real order", "steps": "s", "expected": "e", "why": "w"})))
+        self.assert_issue(self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "v"), "without a Repro case")
+
+    def test_comment_requires(self):
+        self.config(comment_requires=["story", "user_sees", "other_apps", "not_checked"])
+        self.assertEqual(self.prove().returncode, 0)
+        rec = lambda: self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "v")
+        for x in ("tickets[].story", "tickets[].user_sees", "tickets[].other_apps", "not_checked:"):
+            self.assert_issue(rec(), x)
+        self.edit(lambda q: (q.update(not_checked=[]), q["tickets"][0].update(
+            story="As a user, I want x, so that y.", other_apps="none: one app", user_sees=[{"where": "Form", "before": "—", "after": "ok"}])))
+        self.assert_issue(rec(), "user_sees")
+        self.edit(lambda q: q["tickets"][0]["user_sees"][0].update(before="It closes"))
+        self.assertEqual(rec().returncode, 0, rec().stdout)
+
+    def test_reflect_counts_reasons_and_rounds(self):
+        self.assertNotEqual(self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "v").returncode, 0)
+        self.assertEqual(self.prove().returncode, 0)
+        time.sleep(1.1)  # records are dated to the second
+        self.assertEqual(self.run_v("record", self.qa_path, "--stage", "merge", "--verifier", "v").returncode, 0)
+        r = self.run_s(os.path.join(GATE, "reflect.py"))
+        self.assertIn("1 run(s), 2 gate record(s). First pass on try 1: 0, later: 1, never: 0", r.stdout, r.stderr)
+        self.assertIn("| proof |", r.stdout)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class Design(Gate):
+    """The app said something else than the design, the reason stood in a code comment, and nobody was told."""
+
+    FRAMES = [{"id": "1:2", "name": "Alerts", "texts": ["9:41", "New arrivals", "Be the first to know\nabout offers", "\u20ac 12,00"]},
+              {"id": "1:3", "name": "Sign in", "texts": ["Log in"]}]
+
+    def setUp(self):
+        super().setUp()
+        self.env["WRECKIT_KIT_URL"] = "https://kit.example/v2"
+        self.std_repo()
+        b = os.path.join(self.tmp, "bin")
+        write(self.tmp, {"shop.fig": "x", "frames.json": json.dumps(self.FRAMES),
+                         "bin/openpencil": f'#!/bin/sh\ncat "{self.tmp}/frames.json"\n'})
+        os.chmod(os.path.join(b, "openpencil"), 0o755)
+        self.env["PATH"] = b + os.pathsep + self.env["PATH"]
+        self.shot = os.path.join(self.tmp, "s.png")
+        open(self.shot, "wb").write(PNG)
+        self.g = os.path.join(self.tmp, "qa", "grids")
+        self.design = {"file": os.path.join(self.tmp, "shop.fig")}
+        self.write_qa()
+        self.assertEqual(self.prove().returncode, 0)
+
+    def write_qa(self, **design):
+        c = TeamRules.cases(self, c1="grids/C1.json", s1=TeamRules.grid(self, "S1"))
+        self.qa(tickets=[{"id": "APP-1", "kind": "feature", "fixed": ["x"], "figma": "https://www.figma.com/design/KEY/x?node-id=1-1",
+                          "design": {**self.design, **design}}], cases=c)
+
+    def run_s(self, name, *a):
+        return subprocess.run([sys.executable, os.path.join(SCRIPTS, name), *a], capture_output=True, text=True, env=self.env)
+
+    def screen(self, row, node, text):
+        write(self.tmp, {"dump.txt": text})
+        for a in (["--device", "Figma", "--platform", "design", "--node", node],
+                  ["--device", "P", "--platform", "ios", "--text", os.path.join(self.tmp, "dump.txt")]):
+            r = self.run_s("grid.py", "add", self.g, "C1", "--row", row, "--shot", self.shot, *a)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def compose(self):
+        r = self.run_s("grid.py", "compose", self.g, "C1", "--result", "Pass", "--shows", "s", "--expected", "e", "--build",
+                       f"commit {self.head[:7]}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def check(self):
+        return self.run_s("design_check.py", self.qa_path)
+
+    def gate(self):
+        return self.run_v("record", self.qa_path, "--stage", "ready", "--verifier", "agent-fresh")
+
+    def test_a_changed_text_and_a_missing_screen_are_named(self):
+        self.screen("Alerts", "1:2", "15:29\nNew in\nBe the first to know about\noffers\n\u20ac 99,00\n")
+        self.compose()
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('the design says "New arrivals", P shows "New in" (Alerts)', r.stdout)
+        self.assertIn("'Sign in' (1:3, \"Log in\") is not shot", r.stdout)
+        self.assertEqual(r.stdout.count("- APP-1"), 2, "clocks, prices and other line breaks are no difference:" + r.stdout)
+        self.assert_issue(self.gate(), 'the design says "New arrivals"')
+
+    def test_a_reason_opens_the_gate_and_stands_in_the_comment(self):
+        self.screen("Alerts", "1:2", "New in\nBe the first to know about offers\n")
+        self.compose()
+        self.write_qa(differences=[{"text": "New arrivals", "why": "The customer chose this text"}], skip={"1:3": "Not in this ticket"})
+        self.assertEqual(self.check().returncode, 0)
+        self.assertNotIn("design", self.gate().stdout + self.gate().stderr)
+        r = self.run_s("report.py", "comment", self.qa_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = open(r.stdout.strip()).read()
+        self.assertIn("| Alerts | New arrivals | New in | The customer chose this text |", out)
+        self.assertIn("Not in this ticket", out)
+
+    def test_an_empty_reason_is_no_reason(self):
+        self.screen("Alerts", "1:2", "New in\nBe the first to know about offers\n")
+        self.screen("Sign in", "1:3", "LOG IN\n")
+        self.compose()
+        self.write_qa(differences=[{"text": "New arrivals", "why": " "}])
+        r = self.check()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.count("- APP-1"), 1, r.stdout)
+
+    def test_the_gate_wants_the_check_and_wants_it_again_after_new_shots(self):
+        self.screen("Alerts", "1:2", "New arrivals\nBe the first to know about offers\n")
+        self.screen("Sign in", "1:3", "Log in\n")
+        self.compose()
+        self.assert_issue(self.gate(), "the design was not compared with the screens")
+        self.assertEqual(self.check().returncode, 0)
+        self.assertNotIn("design", self.gate().stdout + self.gate().stderr)
+        open(self.shot, "wb").write(PNG + b"new")
+        self.screen("Sign in", "1:3", "Register\n")
+        self.compose()
+        self.assert_issue(self.gate(), "the screens changed since the design was compared")
+
+    def test_a_ticket_without_a_design_file_is_left_alone(self):
+        self.design = {}
+        self.write_qa()
+        self.assertEqual(self.check().returncode, 0)
+        self.assertNotIn("design", self.gate().stdout + self.gate().stderr)
+
+
+class Guard(Gate):
+    """A merge without a PASS is stopped where it is typed; everything else goes through."""
+
+    def setUp(self):
+        super().setUp()
+        self.std_repo()
+        far = os.path.join(self.tmp, "group", "shop.git")
+        subprocess.run(["git", "init", "-q", "--bare", far], check=True)
+        self.git("remote", "add", "origin", far)
+        self.git("push", "-q", "origin", "HEAD:refs/merge-requests/7/head")
+        write(self.home, {".config/wreck-it/config.json": json.dumps({"guard_merge": ["group/shop"]})})
+
+    def hook(self, tool="Bash", **given):
+        r = subprocess.run([sys.executable, os.path.join(GATE, "guard.py")], capture_output=True, text=True, env=self.env,
+                           input=json.dumps({"tool_name": tool, "tool_input": given, "cwd": self.repo}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_every_way_to_merge_is_stopped_without_a_pass(self):
+        for given in ({"command": "glab mr merge 7 --yes"}, {"command": "curl -X PUT https://h/api/v4/projects/1/merge_requests/7/merge"},
+                      {"command": "for i in 7; do curl -X PUT https://h/merge_requests/$i/merge; done"}):
+            self.assertIn('"deny"', self.hook(**given), given)
+        self.assertIn('"deny"', self.hook("mcp__x__call", arguments={"method": "PUT", "path": "projects/1/merge_requests/7/merge"}))
+        self.assertIn('"deny"', self.hook("mcp__x__pull_request_merge", url="https://h/g/shop/-/merge_requests/7"))
+
+    def test_reading_is_not_merging_and_other_repos_are_free(self):
+        for c in ("git status", "curl https://h/merge_requests/7/merge_ref", "grep -r merge_requests/7/merge ."):
+            self.assertEqual(self.hook(command=c), "", c)
+        write(self.home, {".config/wreck-it/config.json": json.dumps({"guard_merge": ["group/other"]})})
+        self.assertEqual(self.hook(command="glab mr merge 7"), "")
+
+    def test_a_pass_opens_it(self):
+        os.makedirs(self.env["WRECKIT_VERDICTS"], exist_ok=True)
+        json.dump({"verdict": "PASS", "stage": "merge", "sha": self.head, "tickets": ["APP-1"]},
+                  open(os.path.join(self.env["WRECKIT_VERDICTS"], self.head + ".json"), "w"))
+        self.assertEqual(self.hook(command="glab mr merge 7"), "")
+
+
 class Film(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="film-")
@@ -1579,6 +1945,28 @@ class Film(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         m = json.load(open(os.path.join(clips, "C1-ios.json")))
         self.assertEqual(m["requests"], 1, "the API request is in the clip, the CDN image is not")
+
+
+    @unittest.skipUnless(shutil.which("uv"), "needs uv (film.py is a uv script)")
+    def test_before_plays_beside_the_fix(self):
+        after, before = os.path.join(self.d, "a.mp4"), os.path.join(self.d, "b.mp4")
+        self.ff(after, ("testsrc2=", 3))
+        self.ff(before, ("color=c=red:", 1))  # shorter: it holds its last picture
+        clips, sizes = os.path.join(self.d, "clips"), []
+        for extra in ([], ["--before", before]):
+            os.makedirs(clips, exist_ok=True)
+            json.dump({"case": "C1", "platform": "ios", "t0": time.time()}, open(os.path.join(clips, "C1-ios.json"), "w"))
+            r = subprocess.run(["uv", "run", "-q", "--script", os.path.join(SCRIPTS, "film.py"), "compose", clips, "--name", "C1-ios",
+                                "--video", after, "--shows", "s", "--expected", "e", "--result", "Pass", "--build", "b", *extra],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            clip = os.path.join(clips, "C1-ios.mp4")
+            sizes.append([float(x) for x in sh("ffprobe", "-v", "error", "-show_entries", "stream=width:format=duration", "-of", "csv=p=0", clip).split()])
+        self.assertGreater(sizes[1][0], sizes[0][0] + 300)
+        self.assertAlmostEqual(sizes[1][1], sizes[0][1], delta=0.3)
+        px = subprocess.run(["ffmpeg", "-v", "error", "-ss", "2.5", "-i", clip, "-vf", "crop=20:20:200:600,scale=1:1", "-frames:v", "1",
+                             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+        self.assertTrue(px[0] > 200 and px[1] < 60, f"the last picture of before is held: {list(px)}")
 
 
 ENVC = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "env_compare.py")

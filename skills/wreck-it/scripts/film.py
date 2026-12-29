@@ -3,22 +3,24 @@
 # requires-python = ">=3.10"
 # dependencies = ["pillow>=10"]
 # ///
-"""Turn a raw screen recording into a clip QA can read without asking: the app on the left, every
-request to the hosts you care about on the right (with the fields that matter), the current step and
-counters along the bottom, and a result card at the end.
+"""Turn a raw screen recording into a clip QA can read without asking: the app on the left (the bug on base next to
+it with --before), what is expected and the checks on the right, every request to the hosts you care about under them,
+the current step, a progress line and counters along the bottom, and a result card at the end.
 
 While filming (the verifier calls these as it acts; times are taken from the wall clock):
-  film.py start <clips-dir> <CASE-ID> <ios|android>   # right after `record start`
+  film.py start <clips-dir> <CASE-ID> <ios|android> [--before]   # right after `record start`; refused until
+                                                       `verdict.py prove` passed, unless this films the bug on base
   film.py step  <clips-dir> "Tap Allow all"            # what the shopper does now
   film.py check <clips-dir> "0 requests to Bloomreach" [--fail]   # an Expected, as seen
   film.py count <clips-dir> cart=2 badge=0             # manual counters (wire counters are automatic)
 
 After `record stop`:
-  film.py compose <clips-dir> --video raw.mp4 --shows "..." --expected "..." --result Pass \
-      --build "6.2.8 (24) OTA 1a2b, commit abc1234" [--wire wire.jsonl] [--hosts 'exponea|firebase'] \
+  film.py compose <clips-dir> --video raw.mp4 --result Pass [--before before.mp4|before.png] [--wire wire.jsonl] [--hosts 'exponea|firebase'] \
       [--fields consent,action,email_id] [--counter bloomreach=exponea --counter firebase=firebase] \
       [--offset 0.4] [--zoom 0.05,0.02,0.3,0.08@3-9] [--exclude REGEX] [--out <clips-dir>/<CASE>-<platform>.mp4]
 
+--shows, --expected and --build come from the qa.json above the folder; give them when there is none.
+--before: the same steps on base, a recording or a screenshot; it plays beside the fix and holds its last picture.
 --offset: seconds the recording started BEFORE `film.py start` (agent-device prints the start time).
 --zoom: small evidence (a notification icon, a badge count) is unreadable at clip size; the inset shows it.
 Requests to image/font/CDN hosts are hidden by default (--exclude '' shows them).
@@ -38,11 +40,15 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import run_state  # noqa: E402
+
 APP_H = 1280
 PANEL_W = 780
 BAR_H = 170
 FPS = 30
 END_CARD_S = 4.0
+GAP = 16  # between the before and the after picture
 FLASH_S = 1.5  # a new request stays highlighted this long
 
 BG = (17, 19, 24)
@@ -147,36 +153,67 @@ def wire_line(w, keys):
     return head, extra
 
 
-def frame(W, H, app_w, case, platform, t, steps, checks, counts, wires, keys, hosts_label, expected=""):
+LABEL_H = 48  # the line over the pictures when before and after stand side by side
+
+
+def frame(W, H, app_w, case, platform, t, steps, checks, counts, wires, keys, hosts_label, expected="", shows="",
+          total=0, before_w=0, wired=True):
+    """`wired` off: no request log was given, so the panel gives its room to what is expected and the checks."""
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
-    x0 = app_w + 24
+    if before_w:
+        for x, w, text, col in ((0, before_w, "BEFORE THE FIX", BAD), (before_w + GAP, app_w, "AFTER THE FIX", OK)):
+            d.rectangle([x, 0, x + w, LABEL_H - 6], fill=(28, 31, 40))
+            d.rectangle([x, LABEL_H - 10, x + w, LABEL_H - 6], fill=col)
+            d.text((x + 16, 7), text, font=font(24, bold=True), fill=col)
+    x0 = (before_w + GAP if before_w else 0) + app_w + 24
+    big = 0 if wired else 6
     pw = W - x0 - 24
     f_h, f_m, f_s = font(26, bold=True), font(19, mono=True), font(17, mono=True)
     # checks: Expected items seen so far
     y = 20
-    if expected:
-        d.text((x0, y), "Expected", font=f_h, fill=FG)
-        y += 38
-        for ln in wrap(d, expected, font(20), pw)[:4]:
-            d.text((x0, y), ln, font=font(20), fill=(200, 205, 215))
-            y += 28
-        y += 18
+    for label, text in (("What was tried", shows), ("Expected", expected)):
+        if not text:
+            continue
+        d.text((x0, y), label, font=f_h, fill=FG)
+        y += 38 + big
+        for ln in wrap(d, text, font(20 + big), pw)[:4 if wired else 6]:
+            d.text((x0, y), ln, font=font(20 + big), fill=(200, 205, 215))
+            y += 28 + big
+        y += 18 + big
     d.text((x0, y), "Checks", font=f_h, fill=FG)
     y += 40
     for c in checks:
         mark, col = ("PASS", OK) if c["ok"] else ("FAIL", BAD)
-        for i, ln in enumerate(wrap(d, c["text"], font(20), pw - 80)):
+        for i, ln in enumerate(wrap(d, c["text"], font(20 + big), pw - 80)):
             if i == 0:
-                d.text((x0, y), mark, font=f_m, fill=col)
-            d.text((x0 + 70, y), ln, font=font(20), fill=FG)
-            y += 28
-        y += 4
+                d.rounded_rectangle([x0, y + 1, x0 + 58, y + 25], 6, fill=col)
+                d.text((x0 + 7, y + 3), mark, font=f_s, fill=BG)
+            d.text((x0 + 72, y), ln, font=font(20 + big), fill=FG)
+            y += 28 + big
+        y += 6 + big
     if not checks:
         d.text((x0, y), "none yet", font=font(20), fill=DIM)
         y += 30
     # requests
-    y += 16
+    if wired:
+        requests(d, x0, y + 16, pw, H, t, wires, keys, hosts_label, f_h, f_s)
+    # bottom bar: case + step + counters
+    by = H - BAR_H
+    d.rectangle([0, by, W, H], fill=(28, 31, 40))
+    d.text((24, by + 20), f"{case}  ·  {platform}  ·  {t:5.1f}s", font=font(24, mono=True), fill=DIM)
+    step = steps[-1]["text"] if steps else "start"
+    sl = wrap(d, f"Step {len(steps)}{f' of {total}' if total else ''}: {step}" if steps else step, font(34, bold=True), W - 48 - 420)
+    for i, ln in enumerate(sl[:2]):
+        d.text((24, by + 58 + i * 44), ln, font=font(34, bold=True), fill=FG)
+    cx = W - 420
+    for i, (k, v) in enumerate(list(counts.items())[:4]):
+        d.text((cx + (i % 2) * 210, by + 24 + (i // 2) * 70), str(k), font=font(20), fill=DIM)
+        d.text((cx + (i % 2) * 210, by + 48 + (i // 2) * 70), str(v), font=font(32, bold=True), fill=FG)
+    return img
+
+
+def requests(d, x0, y, pw, H, t, wires, keys, hosts_label, f_h, f_s):
     d.text((x0, y), "Requests" + (f"  ({hosts_label})" if hosts_label else ""), font=f_h, fill=FG)
     y += 42
     line_h = 26
@@ -207,27 +244,34 @@ def frame(W, H, app_w, case, platform, t, steps, checks, counts, wires, keys, ho
             d.text((x0 + 92, y), "  ".join(extra)[: int(pw / 10.5)], font=f_s, fill=HI if new else (120, 190, 255))
             y += line_h
         y += 6
-    # bottom bar: case + step + counters
-    by = H - BAR_H
-    d.rectangle([0, by, W, H], fill=(28, 31, 40))
-    d.text((24, by + 16), f"{case}  ·  {platform}  ·  {t:5.1f}s", font=font(24, mono=True), fill=DIM)
-    step = steps[-1]["text"] if steps else "start"
-    sl = wrap(d, f"Step {len(steps)}: {step}" if steps else step, font(34, bold=True), W - 48 - 420)
-    for i, ln in enumerate(sl[:2]):
-        d.text((24, by + 54 + i * 44), ln, font=font(34, bold=True), fill=FG)
-    cx = W - 420
-    for i, (k, v) in enumerate(list(counts.items())[:4]):
-        d.text((cx + (i % 2) * 210, by + 20 + (i // 2) * 70), str(k), font=font(20), fill=DIM)
-        d.text((cx + (i % 2) * 210, by + 44 + (i // 2) * 70), str(v), font=font(32, bold=True), fill=FG)
-    return img
 
 
-def end_card(W, H, case, platform, shows, expected, result, build, checks, note):
+def last_picture(src, tmp, name):
+    """The last picture of a recording, or the screenshot itself."""
+    if src.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+        return src
+    out = os.path.join(tmp, name + ".png")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-sseof", "-0.5", "-i", src, "-update", "1", out], check=False)
+    return out if os.path.exists(out) else None
+
+
+def end_card(W, H, case, platform, shows, expected, result, build, checks, note, pictures=()):
+    """The result, what it rests on, and the last picture of the app (before and after) at the right."""
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
+    x = W - 40
+    for label, col, p in reversed([q for q in pictures if q[2]]):
+        im = Image.open(p).convert("RGB")
+        im.thumbnail((420, H - 200))
+        x -= im.width
+        img.paste(im, (x, 120))
+        d.rectangle([x, 108, x + im.width, 113], fill=col)
+        d.text((x, 72), label, font=font(26, bold=True), fill=col)
+        x -= 28
+    full, W = W, x - 20 if x < W - 40 else W
     ok = result.lower().startswith("pass")
     col = OK if ok else BAD
-    d.rectangle([0, 0, W, 16], fill=col)
+    d.rectangle([0, 0, full, 16], fill=col)
     y = 80
     d.text((60, y), f"{case} · {platform}", font=font(36, mono=True), fill=DIM)
     y += 70
@@ -345,13 +389,33 @@ def compose(a):
     t0 = meta["t0"] - a.offset  # the recording began `offset` seconds before `start`: video 0 is earlier
     events = [json.loads(l) for l in open(os.path.join(d, name + ".events.jsonl"))] if os.path.exists(
         os.path.join(d, name + ".events.jsonl")) else []
+    was = meta.get("side") == "before"
+    case_ = run_state.case_of(d, case[:-7] if was and case.endswith("-before") else case)
+    if not a.before and not was and case_.get("before"):  # the raw recording or picture of the bug, when qa.json has it
+        b = os.path.join(os.path.dirname(run_state.find_qa(d)), case_["before"])
+        if os.path.isfile(b) and not os.path.exists(os.path.splitext(b)[0] + ".json"):
+            a.before = b
+    a.shows = a.shows or case_.get("qa_text") or case_.get("shows")
+    a.expected = a.expected or case_.get("expected")
+    a.build = a.build or ("base, before the fix" if was else run_state.build_text(d))
+    for k in ("shows", "expected", "build"):
+        if not getattr(a, k):
+            sys.exit(f"--{k} missing, and no qa.json above {d} has it for {case}")
+    bad = None if was else run_state.wrong_build(d, case, a.build) or run_state.too_old(d, meta["t0"])
+    if bad:
+        sys.exit(bad)
     vw, vh, dur = probe(a.video)
     cap = video_cap()
     if cap and dur > cap + 0.5:
         sys.exit(f"the recording is {dur:.0f}s; video_max_seconds in config.json is {cap}: one point per video, "
                  f"trim it (ffmpeg -ss/-t) or show the screens in a grid (grid.py)")
     app_w = int(round(vw * APP_H / vh / 2)) * 2
-    W, H = app_w + PANEL_W, APP_H + BAR_H
+    top = left = before_w = 0
+    if a.before:
+        bw, bh = Image.open(a.before).size if a.before.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) else probe(a.before)[:2]
+        before_w = int(round(bw * APP_H / bh / 2)) * 2
+        top, left = LABEL_H, before_w + GAP
+    W, H = left + app_w + PANEL_W, top + APP_H + BAR_H
     hosts = re.compile(a.hosts) if a.hosts else None
     # auto: hide static GETs unless --hosts already picks what to show; '' shows all; else a regex over host+path
     exclude = (static_request if a.exclude == "auto" and not hosts else None if a.exclude in ("auto", "")
@@ -407,7 +471,8 @@ def compose(a):
             if e["k"] == "count" and e["t"] <= p:
                 counts.update(e["v"])
         ws = [w for w in wires if w["t"] <= p]
-        img = frame(W, H, app_w, case, platform, p, steps, checks, counts, ws, keys, a.hosts_label or a.hosts or "", a.expected)
+        img = frame(W, H, app_w, case, platform, p, steps, checks, counts, ws, keys, a.hosts_label or a.hosts or "",
+                    a.expected, a.shows, sum(1 for e in events if e["k"] == "step"), before_w, bool(a.wire))
         f = os.path.join(tmp, f"f{i:05d}.png")
         img.save(f)
         nxt = merged[i + 1] if i + 1 < len(merged) else dur
@@ -421,7 +486,10 @@ def compose(a):
     if any(not c["ok"] for c in checks_all) and result.lower().startswith("pass"):
         bad = "; ".join(c["text"] for c in checks_all if not c["ok"])
         sys.exit(f"failed check(s) on this clip but --result says Pass: {bad}")
-    end = end_card(W, H, case, platform, a.shows, a.expected, result, a.build, checks_all, a.note)
+    last = [("After" if a.before else "At the end", OK if result.lower().startswith("pass") else BAD, last_picture(a.video, tmp, "after"))]
+    if a.before:
+        last.insert(0, ("Before", BAD, last_picture(a.before, tmp, "before")))
+    end = end_card(W, H, case, platform, a.shows, a.expected, result, a.build, checks_all, a.note, last)
     endf = os.path.join(tmp, "end.png")
     end.save(endf)
     out = a.out or os.path.join(d, f"{name}.mp4")
@@ -437,17 +505,26 @@ def compose(a):
         fc += (f"[zs{i}]crop=trunc(iw*{w}/2)*2:trunc(ih*{h}/2)*2:trunc(iw*{x}/2)*2:trunc(ih*{y}/2)*2,"
                f"scale={zw}:{zh}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,"
                f"pad=iw+8:ih+8:4:4:color=0xFFD65C[z{i}];")
-    fc += "[c][app]overlay=0:0:shortest=1[m0];"
+    # a line along the top of the bottom bar grows with the clip, so a viewer knows how much is left
+    fc += (f"[c][app]overlay={left}:{top}:shortest=1[ma];color=c=0x4AC978:s={W}x6:r={FPS}[bar];"
+           f"[ma][bar]overlay=x='-{W}+{W}*t/{dur:.3f}':y={H - BAR_H}:shortest=1[mb];")
+    if a.before:  # it holds its last picture when it is shorter than the fix
+        fc += (f"[3:v]fps={FPS},scale={before_w}:{APP_H},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration={dur:.3f}[was];"
+               f"[mb][was]overlay=0:{top}:shortest=1[m0];")
+    else:
+        fc += "[mb]null[m0];"
     for i, (x, y, w, h, t1, t2) in enumerate(zooms):
         en = f"enable='between(t,{t1:.3f},{t2:.3f})'"
-        fc += (f"[m{i}]drawbox=x={int(x * app_w)}:y={int(y * APP_H)}:w={int(w * app_w)}:h={int(h * APP_H)}:"
+        fc += (f"[m{i}]drawbox=x={left + int(x * app_w)}:y={top + int(y * APP_H)}:w={int(w * app_w)}:h={int(h * APP_H)}:"
                f"color=0xFFD65C:t=5:{en}[b{i}];"
-               f"[b{i}][z{i}]overlay={app_w + 20}:{APP_H}-h-16:{en}[m{i + 1}];")
+               f"[b{i}][z{i}]overlay={left + app_w + 20}:{top + APP_H}-h-16:{en}[m{i + 1}];")
     fc += (f"[m{n}]trim=duration={dur:.3f},setpts=PTS-STARTPTS[main];"
            f"[2:v]fps={FPS},format=yuv420p,setsar=1,trim=duration={END_CARD_S}[end];"
            f"[main][end]concat=n=2:v=1:a=0[v]")
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", os.path.join(tmp, "list.txt"),
            "-i", a.video, "-loop", "1", "-t", str(END_CARD_S), "-i", endf,
+           *(["-loop", "1", "-t", f"{dur:.3f}"] if a.before and not a.before.lower().endswith((".mp4", ".mov", ".webm", ".mkv")) else []),
+           *(["-i", a.before] if a.before else []),
            "-filter_complex", fc, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
            "-movflags", "+faststart", out]
     subprocess.run(cmd, check=True)
@@ -469,6 +546,7 @@ def main():
     s.add_argument("dir")
     s.add_argument("case")
     s.add_argument("platform", choices=["ios", "android", "web", "api", "desktop"])
+    s.add_argument("--before", action="store_true", help="this films the bug on base, before the fix")
     s = sub.add_parser("step")
     s.add_argument("dir")
     s.add_argument("text")
@@ -483,10 +561,11 @@ def main():
     s.add_argument("dir")
     s.add_argument("--name", help="<CASE>-<platform>; default the clip in progress")
     s.add_argument("--video", required=True)
-    s.add_argument("--shows", required=True)
-    s.add_argument("--expected", required=True)
+    s.add_argument("--before", help="a recording or screenshot of the bug on base, shown beside the fix")
+    s.add_argument("--shows", default="")
+    s.add_argument("--expected", default="")
     s.add_argument("--result", required=True)
-    s.add_argument("--build", required=True)
+    s.add_argument("--build", default="")
     s.add_argument("--note", default="")
     s.add_argument("--wire")
     s.add_argument("--hosts", help="regex of hosts to show; default all")
@@ -507,12 +586,13 @@ def main():
     a = p.parse_args()
     if a.cmd == "start":
         os.makedirs(a.dir, exist_ok=True)
-        name = f"{a.case}-{a.platform}"
+        # a name of its own: the clip of the bug and the clip of the fix keep separate events
+        name = f"{a.case}{'-before' if a.before else ''}-{a.platform}"
         open(cur_path(a.dir), "w").write(name)
         ev = os.path.join(a.dir, name + ".events.jsonl")
         if os.path.exists(ev):
             os.remove(ev)
-        json.dump({"case": a.case, "platform": a.platform, "t0": time.time()},
+        json.dump({"case": a.case, "platform": a.platform, "t0": time.time(), "side": "before" if a.before else "after"},
                   open(os.path.join(a.dir, name + ".json"), "w"))
         print(name)
     elif a.cmd == "step":
