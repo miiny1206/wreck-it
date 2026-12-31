@@ -12,6 +12,7 @@ All optional. Without `evidence: "grid"`, a case may use a grid or a clip, and a
 | `needs` | What a case may depend on (`cases[].needs`) and how `doctor.py` answers it: `{"cmd": "..."}` (exit 0 = there), `"yes"`, or `"hand: <why>"` (a person always does it) |
 | `design_files` | `{"<figma file key>": "~/designs/shop.fig"}`: tickets that link to this file are compared with it by `design_check.py` |
 | `comment_requires` | What each ticket must say before Ready: any of `story`, `user_sees`, `other_apps`, `side_effects`, `mr`, `not_checked`. A list for every ticket, or one per level: `{"small": ["user_sees"], "*": ["story", "user_sees"]}` |
+| `reviewers` | Who reads the diff when a review is due, one fresh agent each: a list of texts naming the model and how to start it. Two models from different makers miss different bugs. `code_review.py brief` prints the list |
 | `guard_merge` | `["group/repo"]`: `guard.py`, set as a hook, stops a merge there that has no PASS |
 | `authz_paths` | A regex over file paths (routes, handlers, policies). A diff that touches a matching non-test file needs an `authz` technique in `proof.techniques`, or `proof.authz_none` with why |
 | `ota_first: true` | Only for a team that wants the evidence on the published OTA itself (default: a local release build). The OTA is published first and the evidence is shot on it; `shipped` comes before the ready record |

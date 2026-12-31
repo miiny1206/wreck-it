@@ -20,8 +20,11 @@ A PASS on an earlier commit counts while nothing since touches the files of the 
 By default a fresh agent that never saw the implementation. A level with `fresh_verifier: false` lets the writer
 verify, and `machine_only: true` needs proof only. The gate refuses either when the diff needs a higher level.
 
-For native code, payments, auth or data loss, or when the user asks, one fresh agent first reviews the diff
-(`scripts/code_review.py brief`). Settle its findings before the final prove and shots: each fix is a new commit.
+For native code, payments, auth or data loss, or when the user asks, fresh agents first review the diff: one per
+entry of `reviewers` in config.json, else one. Same brief (`scripts/code_review.py brief`), in parallel, none sees
+another's answer; `record` joins them. Check each finding in the code yourself, also one only a single reviewer made.
+Settle them before the final prove and shots: each fix is a new commit. A reviewer that does not answer is named as
+missing; the others still count.
 
 ## The verifier's brief
 

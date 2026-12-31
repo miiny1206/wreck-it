@@ -2,12 +2,15 @@
 """Code-review lane of the verify gate: a fresh agent that did not write the change reads the diff.
 
   code_review.py brief  <repo> <base> <head> "<what the ticket needs>"   prints the reviewer's brief
-  code_review.py record <repo> <base> <head> <out-dir> <reviewer>        reads the reviewer's answer from its own
+  code_review.py record <repo> <base> <head> <out-dir> <reviewer>...     reads each reviewer's answer from its own
                                                                           transcript, writes <out-dir>/review-<head12>.json
+A council is several reviewers with the same brief, each on another model (config.json `reviewers`). `record` puts
+their findings in one list: a finding two of them made is one entry, `by` says who made it.
 
 <reviewer> is a Claude Code subagent id (Agent tool), a Codex session id, or the path to a session transcript
 (.jsonl) under ~/.claude/projects, ~/.codex/sessions or a directory in $WRECKIT_TRANSCRIPT_ROOTS (colon-separated,
-for other agent harnesses that write JSONL transcripts). The answer is read from the transcript, so nobody
+for other agent harnesses that write JSONL transcripts). For an agent without a transcript of its own:
+<name>=<file with its whole answer>, recorded as handed over by the caller. A transcript answer is read from the transcript, so nobody
 retypes it. verdict.py does not ask for a review: who needs one is in the verify-gate skill.
 """
 import glob
@@ -108,6 +111,12 @@ def assistant_texts(agent):
 
 def verify_review(agent, message_id=None, digest=None):
     """The reviewer's transcript still holds the same review. Returns (review, message id, digest, label)."""
+    name, _, answer = agent.partition("=")
+    if answer and os.path.isfile(os.path.expanduser(answer)):
+        d, h = json_block(open(os.path.expanduser(answer), errors="ignore").read())
+        if d is None:
+            sys.exit(f"{answer} has no ```json review block")
+        return d, None, h, f"{answer} (handed over by the caller for {name})"
     texts, label = assistant_texts(agent)
     for mid, text in reversed(texts):
         if message_id and mid != message_id:
@@ -118,6 +127,34 @@ def verify_review(agent, message_id=None, digest=None):
                 sys.exit("the review in the transcript no longer matches the review file")
             return d, mid, h, label
     sys.exit(f"the reviewer's answer has no ```json review block ({label})")
+
+
+def config_reviewers():
+    try:
+        return json.load(open(os.path.expanduser("~/.config/wreck-it/config.json"))).get("reviewers") or []
+    except (OSError, ValueError):
+        return []
+
+
+def merged(reviews, near=5):
+    """One list from every reviewer's comments, worst first. The same file within `near` lines by another reviewer is
+    the same place: one entry with both texts and the higher severity, so nobody settles it twice."""
+    out = []
+    for name, comments in reviews:
+        mine = []
+        for c in comments:
+            c = {**c, "severity": str(c["severity"]).lower()}
+            line = c.get("line") if isinstance(c.get("line"), int) else None
+            twin = next((o for o in out if line is not None and o["path"] == c["path"] and isinstance(o.get("line"), int)
+                         and abs(o["line"] - line) <= near and name not in o["by"]), None)
+            if twin:
+                twin["by"].append(name)
+                twin["also"] = twin.get("also", []) + [{k: c.get(k) for k in ("severity", "line", "title", "body")}]
+                twin["severity"] = min(twin["severity"], c["severity"], key=SEVERITIES.index)
+            else:
+                mine.append({**c, "by": [name]})
+        out += mine
+    return sorted(out, key=lambda c: SEVERITIES.index(c["severity"]))
 
 
 BRIEF = """You are a code reviewer. You did not write this change. Review it read-only: do not edit files, commit, push,
@@ -157,29 +194,44 @@ def main():
         files = "\n".join(f"- {p}" for p in need) or "- (none)"
         print(BRIEF.format(repo=repo, base=base, head=head, ctx=args[3] if len(args) > 3 else "", files=files))
         print("Left out (binary, deleted or over 512 KB): " + (", ".join(f"{p} ({w})" for p, w in skip.items()) or "none"))
+        who = config_reviewers()
+        if who:
+            print("\nReviewers (not part of the brief), one fresh agent each, none sees another's answer:\n"
+                  + "\n".join(f"- {x}" for x in who))
         return
-    out, reviewer = os.path.expanduser(args[3]), args[4]
-    d, mid, h, label = verify_review(reviewer)
-    if d.get("head") != head or d.get("base") != base:
-        sys.exit(f"the reviewer reviewed {str(d.get('base'))[:10]}..{str(d.get('head'))[:10]}, not {base[:10]}..{head[:10]}")
-    seen = set(d.get("files_reviewed") or [])
-    missing = [p for p in need if p not in seen]
-    bad = [c for c in d.get("comments") or [] if str(c.get("severity", "")).lower() not in SEVERITIES or not c.get("path")]
-    if bad:
-        sys.exit(f"{len(bad)} comment(s) without a path or a known severity: {bad[:2]}")
+    out, reviews, missing_by = os.path.expanduser(args[3]), [], {}
+    if len(args) < 5:
+        sys.exit("record needs at least one reviewer")
+    for reviewer in args[4:]:
+        d, mid, h, label = verify_review(reviewer)
+        name = reviewer.partition("=")[0] if "=" in reviewer else reviewer
+        if d.get("head") != head or d.get("base") != base:
+            sys.exit(f"{name} reviewed {str(d.get('base'))[:10]}..{str(d.get('head'))[:10]}, not {base[:10]}..{head[:10]}")
+        comments = d.get("comments") or []
+        bad = [c for c in comments if str(c.get("severity", "")).lower() not in SEVERITIES or not c.get("path")]
+        if bad:
+            sys.exit(f"{name}: {len(bad)} comment(s) without a path or a known severity: {bad[:2]}")
+        seen = set(d.get("files_reviewed") or [])
+        missing_by[name] = [p for p in need if p not in seen]
+        reviews.append({"reviewer": name, "reviewer_source": label, "message_id": mid, "review_sha256": h,
+                        "files_missing": missing_by[name], "comments": comments})
+    if len(missing_by) < len(reviews):
+        sys.exit("two reviewers have the same name")
     os.makedirs(out, exist_ok=True)
     f = os.path.join(out, f"review-{head[:12]}.json")
-    rec = {"reviewer": reviewer, "reviewer_source": label, "message_id": mid, "review_sha256": h,
-           "base": base, "head": head, "files_required": need, "files_skipped": skip, "files_missing": missing,
-           "comments": d.get("comments") or []}
-    json.dump(rec, open(f, "w"), indent=1)
+    found = merged([(r["reviewer"], r["comments"]) for r in reviews])
+    json.dump({"base": base, "head": head, "files_required": need, "files_skipped": skip, "comments": found,
+               "reviews": reviews}, open(f, "w"), indent=1, ensure_ascii=False)
     n = {}
-    for c in rec["comments"]:
-        n[c["severity"].lower()] = n.get(c["severity"].lower(), 0) + 1
-    print(f"review {head[:12]}: {len(rec['comments'])} findings " + " ".join(f"{k}={v}" for k, v in sorted(n.items()))
-          + f", {len(need) - len(missing)}/{len(need)} files reviewed -> {f}")
-    if missing:
-        sys.exit(f"the reviewer did not read {len(missing)} file(s): {missing[:8]}. Run it again on those; verdict.py refuses a PASS until then.")
+    for c in found:
+        n[c["severity"]] = n.get(c["severity"], 0) + 1
+    print(f"review {head[:12]}: {len(found)} findings " + " ".join(f"{k}={n[k]}" for k in SEVERITIES if k in n)
+          + (f", {sum(len(c['by']) > 1 for c in found)} made by more than one reviewer" if len(reviews) > 1 else "") + f" -> {f}")
+    for c in found:
+        print(f"- {c['severity']} {c['path']}:{c.get('line', '?')} {c.get('title', '')} [{', '.join(c['by'])}]")
+    short = {k: v for k, v in missing_by.items() if v}
+    if short:
+        sys.exit("not every file was read, ask again for those: " + "; ".join(f"{k}: {', '.join(v[:8])}" for k, v in short.items()))
 
 
 if __name__ == "__main__":

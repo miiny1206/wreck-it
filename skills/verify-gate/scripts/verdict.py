@@ -785,6 +785,11 @@ def diff_needs(qa, tid, lv):
     return why
 
 
+def named(text, ids):
+    """The ids a text names as whole words: "HT-1." and "HT-1/HT-2" name HT-1, "HT-10" does not."""
+    return {i for i in ids if i and re.search(rf"(?<![\w-]){re.escape(str(i))}(?![\w-])", text)}
+
+
 def check_levels(qa, out):
     """Each ticket names its check level; the level says which checklist items must be answered, on how many
     platforms, whether a video is allowed and whether the design is compared. The level can not be lower than
@@ -819,23 +824,23 @@ def check_levels(qa, out):
         want = spec.get("checklist", [])
         want = list(items) if want == "all" else want
         got = t.get("checklist") or {}
-        for k in want:
+        for k in want + [k for k in got if k in items and k not in want]:
             v = str(got.get(k, "")).strip()
             if not v:
                 out.append(f"{t['id']}: checklist '{k}' ({items.get(k, '')}) missing: 'pass: <case id>', 'hand: <hand test id>' or 'n/a: <why>'")
             elif re.match(r"(?i)^n/?a\s*[:(—-]\s*\S", v):
-                todo = set(re.split(r"[\s,;:()]+", v)) & hand_ids
+                todo = named(v, hand_ids)
                 if todo:
                     out.append(f"{t['id']}: checklist '{k}' says n/a, but a person still has to do it: write "
                                f"'hand: {', '.join(sorted(todo))}'")
             elif re.match(r"(?i)^hand\s*:", v):
-                if not set(re.split(r"[\s,;:()]+", v[4:])) & hand_ids:
+                if not named(v[4:], hand_ids):
                     out.append(f"{t['id']}: checklist '{k}' says hand but names no hand test (qa.hand_tests)")
             elif re.match(r"(?i)^pass\b", v):
-                if k in by_hand and not set(re.split(r"[\s,;:()]+", v[4:])) & hand_ids:
+                if k in by_hand and not named(v[4:], hand_ids):
                     out.append(f"{t['id']}: checklist '{k}' is checked by hand: name the hand test QA runs "
                                f"(qa.hand_tests, pass: <id>)")
-                elif not set(re.split(r"[\s,;:()]+", v[4:])) & case_ids:
+                elif not named(v[4:], case_ids):
                     out.append(f"{t['id']}: checklist '{k}' says pass but names no case or hand test of this run "
                                f"(pass: <case id>)")
             else:

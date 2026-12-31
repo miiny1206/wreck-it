@@ -54,8 +54,15 @@ def build_text(b):
     return f"{b.get('version', '')} ({inside})" if inside else str(b.get("version", ""))
 
 
-def gate_status(qa):
-    """How the comment opens: "Ready for Test" only when the gate's last ready record of this run passed."""
+def named(text, ids):
+    """The ids a text names as whole words: "HT-1." and "HT-1/HT-2" name HT-1, "HT-10" does not."""
+    return {i for i in ids if i and re.search(rf"(?<![\w-]){re.escape(str(i))}(?![\w-])", str(text))}
+
+
+def gate_status(qa, tickets=()):
+    """How the comment opens: "Ready for Test" only when the gate's last ready record of this run passed for
+    these tickets, or the user waived the gate for them."""
+    want = {str(t).lstrip("#") for t in tickets}
     d = os.path.expanduser(os.environ.get("WRECKIT_VERDICTS", "~/.claude/verdicts"))
     sha, last = str((qa.get("build") or {}).get("commit") or ""), None
     for f in glob.glob(os.path.join(d, glob.escape(sha) + "*.json")) if len(sha) >= 7 else []:
@@ -64,8 +71,12 @@ def gate_status(qa):
         except (OSError, ValueError):
             continue
         for r in [e] + e.get("history", [])[::-1]:
-            if os.path.realpath(r.get("qa", "")) == os.path.realpath(qa["_path"]) and (
-                    r.get("stage") in ("ready", "release") or r.get("verdict") == "WAIVED"):
+            have = {str(t).lstrip("#") for t in r.get("tickets") or []}
+            if have and not want <= have:
+                continue
+            # a waiver is of the commit: it names no qa.json
+            if r.get("verdict") == "WAIVED" or (r.get("stage") in ("ready", "release") and r.get("qa")
+                                                and os.path.realpath(r["qa"]) == os.path.realpath(qa["_path"])):
                 last = r
                 break
     return "Ready for Test" if last and last.get("verdict") in ("PASS", "WAIVED") else "Draft, not ready for test yet"
@@ -113,7 +124,7 @@ def level_label(level):
 def checklist_lines(qa, t, short=False):
     """Each checklist answer in screen words: '<item>: ✅ (C2)', '<item>: by hand (HT-1)' for what a person still has
     to do, or '<item>: N/A (why)'. `short` counts the N/A items instead: their reasons are in the report."""
-    hands = {str(h.get("id")) for h in (qa.get("qa") or {}).get("hand_tests") or []}
+    hands = {str(h["id"]) for h in (qa.get("qa") or {}).get("hand_tests") or [] if h.get("id")}
     none = 0
     items = _levels().get("items", {})
     out = []
@@ -127,8 +138,8 @@ def checklist_lines(qa, t, short=False):
                 out.append(f"{label}: N/A ({m.group(1)})")
         else:
             rest = re.sub(r"(?i)^(pass|hand)\s*[:—-]?\s*", "", v)
-            words = set(re.split(r"[\s,;:()]+", rest))
-            mark = "by hand" if v.lower().startswith("hand") or words & hands else "✅"
+            mark = ("by hand" if re.match(r"(?i)hand\b", v) or named(rest, hands) else
+                    "✅" if re.match(r"(?i)pass\b", v) else "not answered")
             out.append(f"{label}: {mark}" + (f" ({rest})" if rest else ""))
     if short and none:
         out.append(f"{none} more do{'es' if none == 1 else ''} not apply, reasons in the report")
@@ -368,14 +379,16 @@ def proof_numbers(qa, cases, mine):
     red, listed = repro_state(qa, mine)
     if listed:
         out.append(("Repro tests", f"{red}/{listed}" if red != listed else str(red), "red before the fix, green after"))
+    killed, total, mu = mutants(qa)
     for n, e in T.items():
+        if n == "mutation" and total:
+            continue  # the tile below has the count
         name, _, unit = tech(n)
         tests = f"{e['tests']} test{'s' if e['tests'] != 1 else ''}"
         if e["runs"] > 1:
             out.append((name, f"{e['runs']:,}", f"{unit} in {tests}"))
         else:
             out.append((name, str(e["tests"]), tests))
-    killed, total, mu = mutants(qa)
     if total:
         out.append(("Mutants killed", f"{killed}/{total}", f"{100 * killed / total:.0f}% of the planted bugs caught"))
     if (qa.get("proof") or {}).get("suites"):
@@ -542,7 +555,12 @@ def tests_tab(qa, mine):
     T = by_technique(qa, mine)
     s = []
     rows = []
+    killed, total, mu = mutants(qa)
+    mut = []  # what the mutation entries say: told in the one row that has the count
     for x in [x for x in pr.get("techniques") or [] if mine(x)]:
+        if total and str(x.get("name", "")).strip().lower() == "mutation":
+            mut.append(x)
+            continue
         name, does, unit = tech(x.get("name"))
         what = E(str(x.get("target") or ""))
         if x.get("against"):
@@ -553,13 +571,15 @@ def tests_tab(qa, mine):
         rows.append([f'<x-text type="strong">{E(name)}</x-text><br><x-text color="muted" size="sm">{E(does)}</x-text>', what,
                      (f"{num(x['runs']):,} {E(unit)}" if num(x.get("runs")) else "1 run") + seed,
                      E(str(x["found"])) if x.get("found") else "Nothing found", chip(str(x.get("result", "")).capitalize())])
-    killed, total, mu = mutants(qa)
     if total:
         name, does, unit = tech("mutation")
         files = ", ".join(str(f) for f in mu.get("files") or [])
         rows.append([f'<x-text type="strong">{name}</x-text><br><x-text color="muted" size="sm">{does}</x-text>',
-                     E((str(mu.get("tool") or "") + ": " + files)[:220].strip(": ")), f"{total:,} {unit}",
-                     E(f"{killed} killed, {total - killed} left" + (f": {mu['survivors_note']}" if mu.get("survivors_note") else "")),
+                     "<br>".join(E(w) for w in [(str(mu.get("tool") or "") + ": " + files)[:220].strip(": ")]
+                                 + [str(x.get("target") or "") for x in mut] if w), f"{total:,} {unit}",
+                     "<br>".join(E(w) for w in [f"{killed} killed, {total - killed} left"
+                                               + (f": {mu['survivors_note']}" if mu.get("survivors_note") else "")]
+                                 + [str(x.get("found") or "") for x in mut] if w),
                      chip("Pass" if not num(mu.get("survivors_unexplained")) else "Fail")])
     if rows:
         s.append('<x-section heading="Techniques">' + table(["Technique", "What it checked", "How much", "What it found", "Result"], rows))
@@ -835,7 +855,7 @@ def comment(qa, ticket=None, status=None, mentions=()):
     ts, cases, mine = tickets_of(qa, ticket), cases_of(qa, ticket), for_ticket(ticket)
     b, q = qa.get("build", {}), qa.get("qa", {})
     report = qa.get("report_url")
-    status = status or gate_status(qa)
+    status = status or gate_status(qa, [t["id"] for t in ts])
     one = ts[0] if len(ts) == 1 else None
     hts = [h for h in q.get("hand_tests", []) if mine(h)]
     say = lambda v: ", ".join(v) if isinstance(v, list) else str(v or "")
@@ -948,9 +968,8 @@ def rewrite(text, limit=45):
         out.append(f"{len(lines)} lines, at most {limit}: move cases or details to the report")
     for l in lines:
         plain = re.sub(r"<[^>]+>|\]\([^)]*\)|https?://\S+", " ", l)
-        if l.startswith("| Check level"):
-            continue  # this script wrote the cell from the team's own item names
-        for i, c in enumerate(plain.strip("| ").split("|")):
+        # The check level cell is a list: judge each answer, not their sum.
+        for i, c in enumerate(re.split(r"[|;]" if l.startswith("| Check level") else r"\|", plain.strip("| "))):
             c = c.strip()
             if len(c.split()) > 40:
                 out.append(f"{len(c.split())} words in one cell or line, at most 40: \"{c[:70]}...\"")

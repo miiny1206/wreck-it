@@ -811,6 +811,16 @@ class Report(Gate):
         verdict({"stage": "ready", "verdict": "ISSUES"}, {"stage": "ready", "verdict": "PASS"})
         self.assertIn(ready, self.comment()[0])
         self.assertIn("**Reopened.**", self.comment("--status", "Reopened")[0])
+        verdict({"stage": "ready", "verdict": "PASS", "tickets": ["APP-1"]})
+        self.assertIn(ready, self.comment("--ticket", "APP-1")[0])
+        self.assertIn(draft, self.comment("--ticket", "APP-2")[0], "the gate never looked at APP-2")
+        verdict({"stage": "waived", "verdict": "WAIVED", "tickets": None, "qa": ""})
+        self.assertIn(ready, self.comment()[0], "a waiver names no qa.json")
+
+    def test_only_a_pass_gets_a_tick(self):
+        self.edit(lambda q: q["tickets"][0].update(checklist={"a": "", "b": "not done yet", "c": "pass: C1", "d": "fail: C2"}))
+        out = self.comment("--ticket", "APP-1")[0]
+        self.assertIn("a: not answered; b: not answered (not done yet); c: ✅ (C1); d: not answered (fail: C2)", out)
 
     def test_local_build_is_named_and_mutation_said_once(self):
         def f(q):
@@ -822,6 +832,13 @@ class Report(Gate):
         self.assertIn(f"1.2.3 (local commit {json.load(open(self.qa_path))['build']['commit'][:10]})", out)
         self.assertEqual(out.count("mutation test"), 1, out)
         self.assertIn("mutation test (37 of 40 mutants killed)", out)
+        self.edit(lambda q: q["proof"]["techniques"][-1].update(target="the parser's branches", found="a missing test, added"))
+        page = os.path.join(self.tmp, "r.html")
+        self.assertEqual(self.rep("html", self.qa_path, "--out", page).returncode, 0)
+        out = open(page).read()
+        self.assertEqual(out.count('<x-text type="strong">Mutation test</x-text>'), 1)
+        for kept in ("the parser", "a missing test, added", "37 killed, 3 left"):
+            self.assertIn(kept, out)
 
     def test_comment_is_lean_and_per_ticket(self):
         self.edit(lambda q: q.update(report_url="https://r.example/x"))
@@ -1184,7 +1201,9 @@ class TeamRules(Gate):
                    qa__hand_tests=[{"id": "H1", "device": "iPhone 15", "steps": "s", "expected": "e", "why": "real phone"}])
         self.assertNotIn("checked by hand", self.record().stdout)
         for answer, says in (("hand: H1", ""), ("hand: H9", "says hand but names no hand test"),
-                             ("n/a: not done yet, a person does it in H1", "says n/a, but a person still has to do it")):
+                             ("n/a: not done yet, a person does it in H1", "says n/a, but a person still has to do it"),
+                             ("n/a: a person does it in H1.", "says n/a, but a person still has to do it"),
+                             ("hand: H1/H2", ""), ("hand: H10", "says hand but names no hand test")):
             self.requa(cases=self.cases(), tickets=[{**t[0], "checklist": {"keyboard": answer, "account": "n/a: none"}}],
                        qa__hand_tests=[{"id": "H1", "device": "iPhone 15", "steps": "s", "expected": "e", "why": "real phone"}])
             out = self.record().stdout
@@ -2012,6 +2031,63 @@ class Film(unittest.TestCase):
 
 
 ENVC = os.path.join(HERE, "..", "skills", "wreck-it", "scripts", "env_compare.py")
+
+
+class Council(Gate):
+    """Several reviewers, one list of findings."""
+
+    def rev(self, *a):
+        return subprocess.run([sys.executable, os.path.join(HERE, "..", "skills", "verify-gate", "scripts", "code_review.py"), *a],
+                              capture_output=True, text=True, env=self.env)
+
+    def answer(self, name, comments, files=("lib.py",)):
+        p = os.path.join(self.tmp, name + ".md")
+        with open(p, "w") as f:
+            f.write("Read it.\n```json\n" + json.dumps({"base": self.base_, "head": self.head_, "files_reviewed": list(files),
+                                                      "comments": comments}) + "\n```\n")
+        return f"{name}={p}"
+
+    def setUp(self):
+        super().setUp()
+        self.repo_ = os.path.join(self.tmp, "council")
+        os.makedirs(self.repo_)
+        run = lambda *a: subprocess.run(["git", "-C", self.repo_, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True, text=True).stdout.strip()
+        run("init", "-q")
+        for text in ("a = 1\n", "a = 2\n"):
+            with open(os.path.join(self.repo_, "lib.py"), "w") as f:
+                f.write(text)
+            run("add", "."), run("commit", "-qm", "c")
+        self.base_, self.head_ = run("rev-parse", "HEAD~1"), run("rev-parse", "HEAD")
+
+    def test_same_place_is_one_finding_and_a_lone_one_stays(self):
+        c = lambda sev, line, title: {"severity": sev, "path": "lib.py", "line": line, "title": title, "body": "b"}
+        out = os.path.join(self.tmp, "out")
+        r = self.rev("record", self.repo_, self.base_, self.head_, out,
+                     self.answer("one", [c("low", 10, "wrong total"), c("medium", 40, "only one saw it")]),
+                     self.answer("two", [c("high", 12, "total is off"), c("low", 90, "only two saw it")]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("3 findings high=1 medium=1 low=1, 1 made by more than one reviewer", r.stdout)
+        d = json.load(open(os.path.join(out, f"review-{self.head_[:12]}.json")))
+        self.assertEqual([(x["severity"], x["by"]) for x in d["comments"]],
+                         [("high", ["one", "two"]), ("medium", ["one"]), ("low", ["two"])])
+        self.assertEqual(d["comments"][0]["also"][0]["title"], "total is off")
+        self.assertEqual(len(d["reviews"]), 2)
+
+    def test_an_unread_file_is_named_with_its_reviewer(self):
+        r = self.rev("record", self.repo_, self.base_, self.head_, os.path.join(self.tmp, "out"),
+                     self.answer("one", []), self.answer("two", [], files=[]))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("two: lib.py", r.stderr)
+        self.assertNotIn("one: lib.py", r.stderr)
+
+    def test_brief_names_the_reviewers(self):
+        d = os.path.join(self.home, ".config", "wreck-it")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"reviewers": ["model A", "model B"]}, f)
+        out = self.rev("brief", self.repo_, self.base_, self.head_, "x").stdout
+        self.assertIn("- model A\n- model B", out)
 
 
 class EnvCompare(unittest.TestCase):
